@@ -1,0 +1,43 @@
+# Build directories (including nested module builds)
+build/
+build-*/
+cmake-build-*/
+
+# CMake-generated files and local presets
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+install_manifest.txt
+compile_commands.json
+CMakeUserPresets.json
+.ninja_deps
+.ninja_log
+build.ninja
+
+# Qt Creator local settings
+.qtcreator/
+*.user
+*.user.*
+
+# Compiled outputs and debug files
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.a
+*.lib
+*.log
+*.pdb
+*.ilk
+*.pch
+
+# Local picture test data (current directory name and common spellings)
+/pictset/
+/pictest/
+
+# Office temporary lock files
+~$*

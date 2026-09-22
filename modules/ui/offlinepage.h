@@ -1,0 +1,135 @@
+#ifndef OFFLINEPAGE_H
+#define OFFLINEPAGE_H
+
+#include <QImage>
+#include <QRect>
+#include <QVector3D>
+#include <QWidget>
+
+#include <array>
+#include <memory>
+#include <vector>
+
+class ImageView;
+class PointCloudViewer;
+class ThreeFrequencyFourStepReconstructor;
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QGroupBox;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QPushButton;
+class QSpinBox;
+class QStackedWidget;
+class QTextEdit;
+
+class OfflinePage : public QWidget
+{
+    Q_OBJECT
+
+public:
+    explicit OfflinePage(QWidget* parent = nullptr);
+    ~OfflinePage() override;
+    bool loadDataDirectory(const QString& rootPath);
+
+private:
+    void buildUi();
+    QWidget* createPathPanel(QWidget* parent);
+    QWidget* createWorkflowPanel(QWidget* parent);
+    QWidget* createImagePanel(QWidget* parent);
+    void connectUi();
+
+    void selectDataDirectory();
+    void selectCalibrationFile();
+    void buildCoordinateLut();
+    void runReconstruction();
+    void filterPointCloud();
+    void showPointCloud();
+    void exportPointCloud();
+    bool ensurePointCloudOnCpu(const QString& operationName);
+    void populateImageList();
+    void setPreviewIndex(int index);
+    void changePreviewIndex(int offset);
+    void updateImagePreview();
+    void updateAvailableActions();
+    void handleRoiSelected(const QRect& roi);
+    void clearCurrentRoi();
+    void invalidateCoordinateLut();
+    void invalidatePointCloud(const QString& reason);
+    void appendLog(const QString& message);
+    void updateMatchingModeUi();
+    void updateFrequencyComboItems();
+    bool dualPhaseMode() const;
+    int displayedImageCount() const;
+    std::array<int, 3> fringePeriods(int direction) const;
+
+    QLineEdit* dataDirectoryEdit_ = nullptr;
+    QLineEdit* calibrationFileEdit_ = nullptr;
+    QPushButton* selectDataDirectoryButton_ = nullptr;
+    QPushButton* selectCalibrationButton_ = nullptr;
+    QPushButton* buildCoordinateLutButton_ = nullptr;
+    QLabel* coordinateLutStatusLabel_ = nullptr;
+
+    QListWidget* imageList_ = nullptr;
+    QPushButton* matchingModeButton_ = nullptr;
+    std::array<std::array<QSpinBox*, 3>, 2> fringePeriodSpinBoxes_{};
+    std::array<QCheckBox*, 2> middleOrderConsistencyCheckBoxes_{{nullptr, nullptr}};
+    std::array<QCheckBox*, 2> heterodyneResidualCheckBoxes_{{nullptr, nullptr}};
+    std::array<QDoubleSpinBox*, 2> heterodyneResidualThresholdSpinBoxes_{{nullptr, nullptr}};
+    std::array<QDoubleSpinBox*, 2> modulationThresholdSpinBoxes_{{nullptr, nullptr}};
+    QGroupBox* projectorYParameterBox_ = nullptr;
+    QDoubleSpinBox* epipolarSearchRadiusSpinBox_ = nullptr;
+    std::array<QDoubleSpinBox*, 2> projectorCoordinateSearchRadiusSpinBoxes_{{nullptr, nullptr}};
+    QLabel* secondCoordinateSearchRadiusLabel_ = nullptr;
+    QPushButton* reconstructButton_ = nullptr;
+    QComboBox* parameterModeCombo_ = nullptr;
+    QStackedWidget* parameterStack_ = nullptr;
+    QDoubleSpinBox* rorHorizontalRadiusSpinBox_ = nullptr;
+    QDoubleSpinBox* rorVerticalRadiusSpinBox_ = nullptr;
+    QDoubleSpinBox* rorDisparityRadiusSpinBox_ = nullptr;
+    QSpinBox* rorMinimumNeighborSpinBox_ = nullptr;
+    QPushButton* filterPointCloudButton_ = nullptr;
+    QPushButton* displayCloudButton_ = nullptr;
+    QPushButton* exportPcdButton_ = nullptr;
+
+    QComboBox* cameraSideCombo_ = nullptr;
+    QComboBox* fringeDirectionCombo_ = nullptr;
+    QComboBox* frequencyCombo_ = nullptr;
+    QComboBox* phaseStepCombo_ = nullptr;
+    QPushButton* previousImageButton_ = nullptr;
+    QPushButton* nextImageButton_ = nullptr;
+    QPushButton* fitImageButton_ = nullptr;
+    QPushButton* selectRoiButton_ = nullptr;
+    QPushButton* clearRoiButton_ = nullptr;
+    ImageView* imageView_ = nullptr;
+    QLabel* imageInfoLabel_ = nullptr;
+    PointCloudViewer* pointCloudViewer_ = nullptr;
+    QLabel* summaryLabel_ = nullptr;
+    QTextEdit* logBox_ = nullptr;
+
+    std::array<QImage, 24> leftImages_;
+    std::array<QImage, 24> rightImages_;
+    std::array<QString, 24> leftImageFileNames_;
+    std::array<QString, 24> rightImageFileNames_;
+    QRect leftRoi_;
+    QRect rightRoi_;
+    struct PcdPoint
+    {
+        float x;
+        float y;
+        float z;
+    };
+    std::vector<PcdPoint> pointCloudForExport_;
+    std::unique_ptr<ThreeFrequencyFourStepReconstructor> reconstructor_;
+    int loadedImageCount_ = 0;
+    bool imagesLoaded_ = false;
+    bool coordinateLutAvailable_ = false;
+    bool reconstructionRunning_ = false;
+    bool pointCloudAvailable_ = false;
+    bool pointCloudFiltered_ = false;
+    bool pointCloudHostCacheValid_ = false;
+};
+
+#endif // OFFLINEPAGE_H
