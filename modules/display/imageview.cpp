@@ -20,12 +20,12 @@ ImageView::ImageView(QWidget* parent)
 
 QSize ImageView::sizeHint() const
 {
-    return QSize(800, 600);
+    return QSize(640, 480);
 }
 
 QSize ImageView::minimumSizeHint() const
 {
-    return QSize(560, 420);
+    return QSize(320, 240);
 }
 
 void ImageView::setImage(const QImage& image)

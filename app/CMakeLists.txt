@@ -43,6 +43,8 @@ add_custom_command(TARGET structure_light POST_BUILD
         $<TARGET_FILE_DIR:structure_light>
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CUDAToolkit_BIN_DIR}/cudart64_12.dll"
+        "${CUDAToolkit_BIN_DIR}/cufft64_11.dll"
+        "${CUDAToolkit_BIN_DIR}/nvJitLink_120_0.dll"
         $<TARGET_FILE_DIR:structure_light>
     COMMAND_EXPAND_LISTS
 )

@@ -3,6 +3,7 @@ add_library(algorithm STATIC
     threefrequencyfourstepreconstructor.cpp
     threefrequencyfourstepcuda_p.h
     threefrequencyfourstepcuda.cu
+    phaseautotuning.h
 )
 
 target_include_directories(algorithm
@@ -16,6 +17,7 @@ target_link_libraries(algorithm
         ${OpenCV_LIBS}
     PRIVATE
         CUDA::cudart
+        CUDA::cufft
 )
 
 set_target_properties(algorithm PROPERTIES

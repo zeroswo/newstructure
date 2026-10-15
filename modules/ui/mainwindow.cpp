@@ -8,6 +8,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScreen>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -22,17 +23,16 @@ MainWindow::MainWindow(QWidget* parent)
 void MainWindow::buildUi()
 {
     setWindowTitle(QStringLiteral("双目三频四步结构光测量与开发测试系统"));
-    setMinimumSize(1280, 780);
+    setMinimumSize(720, 480);
 
-    const QScreen* screen = QApplication::primaryScreen();
+    const QScreen* screen = this->screen();
     const QRect available = screen
         ? screen->availableGeometry()
         : QRect(0, 0, 1600, 900);
-    if (available.width() >= 2400 && available.height() >= 1300) {
-        resize(2100, 1180);
-    } else {
-        resize(1600, 940);
-    }
+    // Qt screen geometry is already in logical pixels (including Windows DPI
+    // scaling). Reserve room for the window frame and taskbar.
+    setMinimumSize(qMin(720, available.width() - 40),
+                   qMin(480, available.height() - 60));
 
     auto* root = new QWidget(this);
     root->setObjectName(QStringLiteral("windowRoot"));
@@ -49,6 +49,10 @@ void MainWindow::buildUi()
 
     root->setStyleSheet(QStringLiteral("#windowRoot { background: #f8fafc; }"));
     setCentralWidget(root);
+    resize(qMin(2100, available.width() * 9 / 10),
+           qMin(1180, available.height() * 9 / 10));
+    move(available.center() - QPoint(width() / 2, height() / 2));
+    updateNavigationLayout();
 
     statusBar()->setStyleSheet(QStringLiteral(
         "QStatusBar { min-height: 30px; font-size: 14px; color: #52606d; "
@@ -59,6 +63,7 @@ void MainWindow::buildUi()
 QWidget* MainWindow::createNavigationPanel()
 {
     auto* panel = new QFrame(this);
+    navigationPanel_ = panel;
     panel->setObjectName(QStringLiteral("navigationPanel"));
     panel->setFixedWidth(280);
 
@@ -67,6 +72,7 @@ QWidget* MainWindow::createNavigationPanel()
     layout->setSpacing(12);
 
     auto* title = new QLabel(QStringLiteral("双目三频四步\n结构光测量系统"), panel);
+    navigationTitle_ = title;
     title->setObjectName(QStringLiteral("appTitle"));
     title->setWordWrap(true);
     layout->addWidget(title);
@@ -107,6 +113,26 @@ QWidget* MainWindow::createNavigationPanel()
     return panel;
 }
 
+void MainWindow::resizeEvent(QResizeEvent* event)
+{
+    QMainWindow::resizeEvent(event);
+    updateNavigationLayout();
+}
+
+void MainWindow::updateNavigationLayout()
+{
+    if (!navigationPanel_) {
+        return;
+    }
+    const bool compact = width() < 1500;
+    navigationPanel_->setFixedWidth(compact ? 180 : 280);
+    navigationPanel_->layout()->setContentsMargins(
+        compact ? 12 : 24, compact ? 16 : 28,
+        compact ? 12 : 24, compact ? 12 : 24);
+    navigationTitle_->setStyleSheet(compact
+        ? QStringLiteral("font-size: 18px;") : QString());
+}
+
 QPushButton* MainWindow::createNavigationButton(const QString& text)
 {
     auto* button = new QPushButton(text, this);
@@ -124,6 +150,6 @@ void MainWindow::switchPage(int index)
     offlineButton_->setChecked(index == 0);
     developerTestButton_->setChecked(index == 1);
     statusBar()->showMessage(index == 0
-        ? QStringLiteral("离线测量：ROI · 相位/调制度判死 · 坐标矫正 · 像素匹配 · 点云重建")
+        ? QStringLiteral("离线测量：ROI · 调制度区域选择 · 相位解算 · 坐标矫正 · 像素匹配 · 点云重建")
         : QStringLiteral("开发者测试：原图 ROI · 绝对/包裹相位 · A/C/S/B · 残差与归一化残差"));
 }

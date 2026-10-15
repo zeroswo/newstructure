@@ -1,10 +1,23 @@
 #include "developertestpage.h"
+#include "phaseinputio.h"
+#include "phaseenhancementeditor.h"
+#include "disparityplaneeditor.h"
+#include "responsivepanels.h"
+#include "measurementpagestyle.h"
+#include "measurementparameterstack.h"
 
 #include "imageview.h"
 #include "threefrequencyfourstepreconstructor.h"
+#include "modulationregionselector.h"
+#include "phaseautotuning.h"
+#include "imagefftdialog.h"
 
 #include <opencv2/imgcodecs.hpp>
 
+#include <QDateTime>
+#include <QListWidget>
+#include <QStackedWidget>
+#include <QTextEdit>
 #include <QApplication>
 #include <QCheckBox>
 #include <QColor>
@@ -21,6 +34,9 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QImageReader>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -28,8 +44,8 @@
 #include <QSaveFile>
 #include <QScrollArea>
 #include <QSignalBlocker>
-#include <QSplitter>
 #include <QSpinBox>
+#include <QThread>
 #include <QVBoxLayout>
 #include <QVector>
 
@@ -47,6 +63,7 @@ constexpr int kMaximumImageCount = 24;
 constexpr int kFrequencyCount = 3;
 constexpr int kPhaseStepCount = 4;
 constexpr std::array<int, kFrequencyCount> kDefaultFringePeriods{{24, 26, 28}};
+const std::array<QRgb, 3> kModulationBandColors{{qRgb(220, 53, 69), qRgb(255, 193, 7), qRgb(25, 135, 84)}};
 
 struct ImageFileCandidate
 {
@@ -197,7 +214,11 @@ DeveloperTestPage::DeveloperTestPage(QWidget* parent)
     updateAvailableActions();
 }
 
-DeveloperTestPage::~DeveloperTestPage() = default;
+DeveloperTestPage::~DeveloperTestPage()
+{
+    if (tuningCancellation_) tuningCancellation_->store(true);
+    if (pointWorker_) pointWorker_->wait();
+}
 
 void DeveloperTestPage::buildUi()
 {
@@ -211,174 +232,144 @@ void DeveloperTestPage::buildUi()
 
     auto* content = new QWidget(scrollArea);
     content->setObjectName(QStringLiteral("developerContent"));
-    content->setMinimumWidth(1280);
     auto* rootLayout = new QVBoxLayout(content);
-    rootLayout->setContentsMargins(40, 30, 40, 28);
-    rootLayout->setSpacing(16);
+    rootLayout->setSizeConstraint(QLayout::SetMinAndMaxSize);
+    rootLayout->setContentsMargins(16, 16, 16, 16);
+    rootLayout->setSpacing(12);
 
     auto* title = new QLabel(QStringLiteral("开发者测试"), content);
     title->setObjectName(QStringLiteral("pageTitle"));
     rootLayout->addWidget(title);
 
     auto* subtitle = new QLabel(
-        QStringLiteral("先预览原始条纹图并框选 ROI，再单独计算绝对相位、包裹相位、A/C/S/B、残差或归一化残差；不执行像素匹配或点云重建。"),
+        QStringLiteral("读取 BMP 条纹或 TIFF 包裹相位，可预览、框选 ROI 和分析频谱；设置标定与匹配参数后，可进行完整重建及点云二次拟合评价。"),
         content);
     subtitle->setObjectName(QStringLiteral("pageSubtitle"));
     subtitle->setWordWrap(true);
     rootLayout->addWidget(subtitle);
 
-    auto* inputBox = new QGroupBox(QStringLiteral("输入数据"), content);
-    auto* inputLayout = new QGridLayout(inputBox);
-    inputLayout->setContentsMargins(16, 20, 16, 16);
-    inputLayout->setHorizontalSpacing(12);
-    inputLayout->setVerticalSpacing(10);
-    inputLayout->setColumnStretch(1, 1);
-    dataDirectoryEdit_ = new QLineEdit(inputBox);
-    configurePathEdit(dataDirectoryEdit_);
-    selectDataDirectoryButton_ = new QPushButton(QStringLiteral("选择..."), inputBox);
-    dataStatusLabel_ = new QLabel(QStringLiteral("未读取图像"), inputBox);
-    dataStatusLabel_->setWordWrap(true);
-    inputLayout->addWidget(new QLabel(QStringLiteral("图像目录"), inputBox), 0, 0);
-    inputLayout->addWidget(dataDirectoryEdit_, 0, 1);
-    inputLayout->addWidget(selectDataDirectoryButton_, 0, 2);
-    inputLayout->addWidget(new QLabel(QStringLiteral("读取状态"), inputBox), 1, 0);
-    inputLayout->addWidget(dataStatusLabel_, 1, 1, 1, 2);
-    rootLayout->addWidget(inputBox);
-
-    auto* splitter = new QSplitter(Qt::Horizontal, content);
-    splitter->setChildrenCollapsible(false);
-    splitter->addWidget(createControlPanel(splitter));
-    splitter->addWidget(createDisplayPanel(splitter));
-    splitter->setStretchFactor(0, 0);
-    splitter->setStretchFactor(1, 1);
-    splitter->setSizes({560, 720});
-    rootLayout->addWidget(splitter, 1);
-
-    summaryLabel_ = new QLabel(
-        QStringLiteral("状态：请选择图像目录并设置解算参数。"), content);
+    rootLayout->addWidget(createPathPanel(content));
+    auto* panels = new ResponsivePanels(scrollArea, content);
+    QWidget* parameters = createParameterPanel(panels);
+    auto* rightColumn = new QWidget(panels);
+    rightColumn->setObjectName(QStringLiteral("activityColumn"));
+    auto* rightLayout = new QVBoxLayout(rightColumn);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(12);
+    rightLayout->addWidget(createWorkflowPanel(rightColumn));
+    rightLayout->addWidget(createDisplayPanel(rightColumn));
+    rightLayout->addWidget(createExecutionPanel(rightColumn));
+    rightLayout->addStretch();
+    panels->setPanels(parameters, rightColumn);
+    rootLayout->addWidget(panels, 1);
+    auto* statusBox = new QGroupBox(QStringLiteral("运行状态与日志"), content);
+    auto* statusLayout = new QVBoxLayout(statusBox);
+    statusLayout->setContentsMargins(16, 20, 16, 16);
+    statusLayout->setSpacing(10);
+    summaryLabel_ = new QLabel(statusBox);
     summaryLabel_->setObjectName(QStringLiteral("summaryLabel"));
     summaryLabel_->setWordWrap(true);
-    rootLayout->addWidget(summaryLabel_);
-
-    content->setStyleSheet(QStringLiteral(
-        "#developerContent { background: #f8fafc; }"
-        "#pageTitle { font-size: 26px; font-weight: 600; color: #1f2933; }"
-        "#pageSubtitle { font-size: 15px; color: #52606d; }"
-        "#summaryLabel { min-height: 38px; padding: 8px 12px; color: #1f2933; "
-        "background: #ffffff; border: 1px solid #d9e2ec; border-radius: 4px; }"
-        "QGroupBox { background: #ffffff; border: 1px solid #d9e2ec; "
-        "border-radius: 5px; margin-top: 12px; font-size: 16px; "
-        "font-weight: 600; color: #1f2933; }"
-        "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }"
-        "QLabel, QCheckBox, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { font-size: 15px; }"
-        "QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { border: 1px solid #bcccdc; "
-        "border-radius: 4px; background: #ffffff; padding: 5px 8px; }"
-        "QPushButton { min-height: 36px; padding: 6px 12px; border: 1px solid #9fb3c8; "
-        "border-radius: 4px; background: #ffffff; color: #243b53; font-size: 15px; }"
-        "QPushButton:hover { border-color: #2f80ed; color: #1d4ed8; background: #f0f7ff; }"
-        "QPushButton:pressed { background: #dbeafe; }"
-        "QPushButton:checked { border-color: #e11d48; color: #be123c; background: #fff1f2; }"
-        "QPushButton:disabled { color: #9aa5b1; background: #edf1f5; border-color: #d9e2ec; }"
-        "QPushButton#primaryAction { min-height: 42px; font-weight: 600; "
-        "color: #ffffff; background: #2f80ed; border-color: #2f80ed; }"
-        "QPushButton#primaryAction:hover { background: #1d6fd1; }"));
+    statusLayout->addWidget(summaryLabel_);
+    logBox_ = new QTextEdit(statusBox);
+    logBox_->setReadOnly(true);
+    logBox_->setMinimumHeight(120);
+    logBox_->setMaximumHeight(180);
+    statusLayout->addWidget(logBox_);
+    rootLayout->addWidget(statusBox);
+    setStatus(QStringLiteral("状态：请选择图像目录并设置解算参数。"));
+    content->setStyleSheet(measurementPageStyle());
 
     scrollArea->setWidget(content);
 }
 
-QWidget* DeveloperTestPage::createControlPanel(QWidget* parent)
+QWidget* DeveloperTestPage::createPathPanel(QWidget* parent)
 {
-    auto* box = new QGroupBox(QStringLiteral("开发者单图计算"), parent);
-    box->setMinimumWidth(500);
-    box->setMaximumWidth(620);
+    auto* box = new QGroupBox(QStringLiteral("输入数据"), parent);
+    auto* grid = new QGridLayout(box);
+    grid->setContentsMargins(16, 20, 16, 16);
+    grid->setHorizontalSpacing(12);
+    grid->setVerticalSpacing(10);
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(4, 1);
+    dataDirectoryEdit_ = new QLineEdit(box);
+    configurePathEdit(dataDirectoryEdit_);
+    selectDataDirectoryButton_ = new QPushButton(QStringLiteral("选择..."), box);
+    calibrationEdit_ = new QLineEdit(box);
+    calibrationEdit_->setObjectName(QStringLiteral("pointResidualCalibration"));
+    calibrationEdit_->setMinimumHeight(36);
+    calibrationEdit_->setPlaceholderText(QStringLiteral("K1 / D1 / K2 / D2 / R / T 标定文件"));
+    calibrationBrowseButton_ = new QPushButton(QStringLiteral("选择..."), box);
+    inputModeButton_ = new QPushButton(QStringLiteral("输入：BMP 原始条纹"), box);
+    inputModeButton_->setObjectName(QStringLiteral("wrappedPhaseInputMode"));
+    inputModeButton_->setCheckable(true);
+    inputModeButton_->setToolTip(QStringLiteral("切换为单通道浮点 TIFF 包裹相位，单位 rad；保留整图尺寸，NaN标记矩形ROI外围；每侧3张X或6张先Y后X，各组T1/T2/T3。切换后需重新读取。"));
+    grid->addWidget(new QLabel(QStringLiteral("输入格式"), box), 1, 0);
+    grid->addWidget(inputModeButton_, 1, 1, 1, 2);
+    grid->addWidget(new QLabel(QStringLiteral("图像目录"), box), 0, 0);
+    grid->addWidget(dataDirectoryEdit_, 0, 1);
+    grid->addWidget(selectDataDirectoryButton_, 0, 2);
+    grid->addWidget(new QLabel(QStringLiteral("标定参数"), box), 0, 3);
+    grid->addWidget(calibrationEdit_, 0, 4);
+    grid->addWidget(calibrationBrowseButton_, 0, 5);
+    return box;
+}
+
+QWidget* DeveloperTestPage::createWorkflowPanel(QWidget* parent)
+{
+    auto* box = new QGroupBox(QStringLiteral("数据与流程"), parent);
     auto* layout = new QVBoxLayout(box);
     layout->setContentsMargins(16, 20, 16, 16);
     layout->setSpacing(10);
+    auto* title = new QLabel(QStringLiteral("三频图片组"), box);
+    title->setStyleSheet(QStringLiteral("font-weight: 600; color: #334e68;"));
+    layout->addWidget(title);
+    imageList_ = new QListWidget(box);
+    imageList_->setMinimumHeight(140);
+    imageList_->setMaximumHeight(210);
+    layout->addWidget(imageList_);
+    dataStatusLabel_ = new QLabel(QStringLiteral("未读取图像"), box);
+    dataStatusLabel_->setWordWrap(true);
+    layout->addWidget(dataStatusLabel_);
+    return box;
+}
 
-    phaseModeButton_ = new QPushButton(
-        QStringLiteral("输出方式：前 12 张 / 投影 X"), box);
+void DeveloperTestPage::setStatus(const QString& message)
+{
+    summaryLabel_->setText(message);
+    logBox_->append(QStringLiteral("[%1] %2")
+        .arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")), message.toHtmlEscaped()));
+}
+
+QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
+{
+    auto* box = new QGroupBox(QStringLiteral("参数设置"), parent);
+    box->setObjectName(QStringLiteral("parameterColumn"));
+    auto* layout = new QVBoxLayout(box);
+    layout->setContentsMargins(12, 18, 12, 12);
+    layout->setSpacing(8);
+    auto* modeRow = new QHBoxLayout;
+    parameterModeCombo_ = new QComboBox(box);
+    parameterModeCombo_->addItems({QStringLiteral("三频四步解算与匹配参数"),
+        QStringLiteral("图像增强"), QStringLiteral("ROI选择"), QStringLiteral("点云二次拟合评价参数")});
+    modeRow->addWidget(new QLabel(QStringLiteral("参数模式"), box));
+    modeRow->addWidget(parameterModeCombo_, 1);
+    layout->addLayout(modeRow);
+    parameterStack_ = new MeasurementParameterStack(box);
+    auto* matchingParameters = new QGroupBox(QStringLiteral("解算与匹配参数"), parameterStack_);
+    auto* matchingLayout = new QVBoxLayout(matchingParameters);
+    matchingLayout->setContentsMargins(12, 18, 12, 12);
+    matchingLayout->setSpacing(8);
+    phaseModeButton_ = new QPushButton(QStringLiteral("输出方式：前 12 张 / 投影 X"), matchingParameters);
     phaseModeButton_->setCheckable(true);
-    phaseModeButton_->setToolTip(
-        QStringLiteral("点击切换为 24 张横竖双方向相位图输出"));
-    layout->addWidget(phaseModeButton_);
-
-    auto* sourceSelectorBox = new QGroupBox(QStringLiteral("当前计算对象"), box);
-    auto* sourceSelectorLayout = new QFormLayout(sourceSelectorBox);
-    sourceSelectorLayout->setContentsMargins(10, 17, 10, 10);
-    sourceSelectorLayout->setHorizontalSpacing(6);
-    sourceSelectorLayout->setVerticalSpacing(7);
-    cameraSideCombo_ = new QComboBox(sourceSelectorBox);
-    cameraSideCombo_->addItems({QStringLiteral("左相机 L"),
-                                QStringLiteral("右相机 R")});
-    directionCombo_ = new QComboBox(sourceSelectorBox);
-    directionCombo_->addItems({QStringLiteral("投影 X / 竖条纹"),
-                               QStringLiteral("投影 Y / 横条纹")});
-    frequencyCombo_ = new QComboBox(sourceSelectorBox);
-    frequencyCombo_->addItems({QStringLiteral("频率 T1"),
-                               QStringLiteral("频率 T2"),
-                               QStringLiteral("频率 T3")});
-    phaseStepCombo_ = new QComboBox(sourceSelectorBox);
-    phaseStepCombo_->addItems({QStringLiteral("相移步 I1"),
-                               QStringLiteral("相移步 I2"),
-                               QStringLiteral("相移步 I3"),
-                               QStringLiteral("相移步 I4")});
-    showSourceButton_ = new QPushButton(QStringLiteral("显示当前原图"), sourceSelectorBox);
-    sourceSelectorLayout->addRow(QStringLiteral("相机"), cameraSideCombo_);
-    sourceSelectorLayout->addRow(QStringLiteral("条纹方向"), directionCombo_);
-    sourceSelectorLayout->addRow(QStringLiteral("条纹频率"), frequencyCombo_);
-    sourceSelectorLayout->addRow(QStringLiteral("原图帧"), phaseStepCombo_);
-    sourceSelectorLayout->addRow(QString(), showSourceButton_);
-    layout->addWidget(sourceSelectorBox);
-
-    auto* differenceBox = new QGroupBox(QStringLiteral("图像差分"), box);
-    auto* differenceLayout = new QGridLayout(differenceBox);
-    differenceLayout->setContentsMargins(10, 17, 10, 10);
-    differenceLayout->setHorizontalSpacing(6);
-    differenceLayout->setVerticalSpacing(7);
-    differenceLayout->setColumnStretch(1, 1);
-    const QString differenceLabels[] = {
-        QStringLiteral("图像 A"), QStringLiteral("图像 B")
-    };
-    for (int imageIndex = 0; imageIndex < 2; ++imageIndex) {
-        differenceImageEdits_[imageIndex] = new QLineEdit(differenceBox);
-        differenceImageEdits_[imageIndex]->setReadOnly(true);
-        differenceImageEdits_[imageIndex]->setMinimumHeight(36);
-        differenceImageEdits_[imageIndex]->setPlaceholderText(
-            QStringLiteral("请选择一张图像"));
-        selectDifferenceImageButtons_[imageIndex] = new QPushButton(
-            QStringLiteral("选择..."), differenceBox);
-        differenceLayout->addWidget(
-            new QLabel(differenceLabels[imageIndex], differenceBox),
-            imageIndex, 0);
-        differenceLayout->addWidget(
-            differenceImageEdits_[imageIndex], imageIndex, 1);
-        differenceLayout->addWidget(
-            selectDifferenceImageButtons_[imageIndex], imageIndex, 2);
-    }
-    computeDifferenceButton_ = new QPushButton(
-        QStringLiteral("计算绝对差分 |A - B|"), differenceBox);
-    const QString differenceHelp = QStringLiteral(
-        "逐像素转为灰度后计算 D(x,y)=|I_A(x,y)-I_B(x,y)|。"
-        "两张图像必须具有相同宽度和高度；两图均为 16 位灰度图时保留 16 位灰度差，"
-        "其他情况统一按 8 位灰度计算。");
-    computeDifferenceButton_->setToolTip(differenceHelp);
-    computeDifferenceButton_->setWhatsThis(differenceHelp);
-    computeDifferenceButton_->setAccessibleDescription(differenceHelp);
-    differenceLayout->addWidget(computeDifferenceButton_, 2, 0, 1, 3);
-    auto* differenceHint = new QLabel(
-        QStringLiteral("计算方式：D(x,y)=|I_A(x,y)-I_B(x,y)|；两张图尺寸必须相同。"),
-        differenceBox);
-    differenceHint->setWordWrap(true);
-    differenceHint->setStyleSheet(QStringLiteral("color: #52606d;"));
-    differenceLayout->addWidget(differenceHint, 3, 0, 1, 3);
-    layout->addWidget(differenceBox);
-
-    auto createDirectionBox = [this, box](int direction, const QString& title) {
-        auto* directionBox = new QGroupBox(title, box);
+    phaseModeButton_->setToolTip(QStringLiteral("点击切换为 24 张横竖双方向相位图输出"));
+    matchingLayout->addWidget(phaseModeButton_);
+    auto createDirectionBox = [this, matchingParameters](int direction, const QString& title) {
+        auto* directionBox = new QGroupBox(title, matchingParameters);
         auto* form = new QFormLayout(directionBox);
         form->setContentsMargins(10, 17, 10, 10);
         form->setHorizontalSpacing(6);
         form->setVerticalSpacing(7);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
         auto* periodEditor = new QWidget(directionBox);
         auto* periodLayout = new QHBoxLayout(periodEditor);
@@ -423,28 +414,186 @@ QWidget* DeveloperTestPage::createControlPanel(QWidget* parent)
             "分别由T1/T2和T2/T3的一阶绝对相位计算T2级次；开启时结果不同即判死，关闭时固定采用T1/T2结果"));
         middleOrderConsistencyCheckBoxes_[direction] = middleOrderConsistency;
 
-        auto* modulation = new QDoubleSpinBox(directionBox);
+        form->addRow(QStringLiteral("投影周期"), periodEditor);
+        form->addRow(QStringLiteral("级次检查"), middleOrderConsistency);
+        form->addRow(QStringLiteral("外差残差"), residualEditor);
+        return directionBox;
+    };
+
+    matchingLayout->addWidget(createDirectionBox(
+        0, QStringLiteral("竖条纹 / 投影 X")));
+    projectorYParameterBox_ = createDirectionBox(
+        1, QStringLiteral("横条纹 / 投影 Y"));
+    matchingLayout->addWidget(projectorYParameterBox_);
+    auto* matchingForm = new QFormLayout;
+    matchingForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    subpixelMethodCombo_ = new QComboBox(matchingParameters);
+    subpixelMethodCombo_->setObjectName(QStringLiteral("pointResidualSubpixelMethod"));
+    subpixelMethodCombo_->addItem(QStringLiteral("中心差分"), int(SubpixelRefinementMethod::CentralDifference));
+    subpixelMethodCombo_->addItem(QStringLiteral("5×5 一次平面"), int(SubpixelRefinementMethod::WeightedPlane5x5));
+    subpixelMethodCombo_->addItem(QStringLiteral("5×5 二次曲面"), int(SubpixelRefinementMethod::Quadratic5x5));
+    subpixelMethodCombo_->addItem(QStringLiteral("一阶极线匹配"), int(SubpixelRefinementMethod::EpipolarPlane1D));
+    subpixelMethodCombo_->addItem(QStringLiteral("邻域视差平面联合匹配"), int(SubpixelRefinementMethod::DisparityPlaneJoint));
+    subpixelMethodCombo_->setCurrentIndex(3);
+    matchingForm->addRow(QStringLiteral("亚像素匹配"), subpixelMethodCombo_);
+    auto* radiusRow = new QWidget(matchingParameters);
+    auto* radiusLayout = new QHBoxLayout(radiusRow);
+    radiusLayout->setContentsMargins(0, 0, 0, 0);
+    for (int direction = 0; direction < 2; ++direction) {
+        radiusLayout->addWidget(new QLabel(direction == 0 ? QStringLiteral("X") : QStringLiteral("Y"), radiusRow));
+        auto* spin = new QDoubleSpinBox(radiusRow);
+        spin->setRange(0.01, 1000.0);
+        spin->setDecimals(2);
+        spin->setValue(3.5);
+        spin->setSuffix(QStringLiteral(" px"));
+        matchingRadiusSpinBoxes_[direction] = spin;
+        radiusLayout->addWidget(spin);
+    }
+    matchingForm->addRow(QStringLiteral("投影坐标搜索半径"), radiusRow);
+    epipolarRadiusSpinBox_ = new QDoubleSpinBox(matchingParameters);
+    epipolarRadiusSpinBox_->setRange(0.01, 100.0);
+    epipolarRadiusSpinBox_->setValue(1.0);
+    epipolarRadiusSpinBox_->setSuffix(QStringLiteral(" px"));
+    matchingForm->addRow(QStringLiteral("极线搜索半径"), epipolarRadiusSpinBox_);
+    matchingLayout->addLayout(matchingForm);
+    disparityPlaneEditor_ = new DisparityPlaneEditor(matchingParameters);
+    matchingLayout->addWidget(disparityPlaneEditor_);
+    matchingLayout->addStretch();
+    parameterStack_->addWidget(matchingParameters);
+    auto* enhancementBox = new QGroupBox(QStringLiteral("图像增强"), parameterStack_);
+    auto* enhancementLayout = new QVBoxLayout(enhancementBox);
+    auto* bandsBox = new QGroupBox(QStringLiteral("滤波前 · 调制度三档预览"), enhancementBox);
+    bandsBox->setObjectName(QStringLiteral("modulationBandsPanel"));
+    auto* bandsForm = new QFormLayout(bandsBox);
+    bandsForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    bandsForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    for (int i = 0; i < 2; ++i) {
+        auto* threshold = new QDoubleSpinBox(bandsBox);
+        threshold->setObjectName(i == 0 ? QStringLiteral("modulationBandLowThreshold")
+                                       : QStringLiteral("modulationBandHighThreshold"));
+        threshold->setDecimals(2);
+        threshold->setRange(0, 65535);
+        threshold->setSingleStep(1);
+        threshold->setValue(i == 0 ? 10 : 30);
+        threshold->setSuffix(QStringLiteral(" 灰度级"));
+        modulationBandThresholdSpinBoxes_[i] = threshold;
+        bandsForm->addRow(i == 0 ? QStringLiteral("低档 / 中档阈值") : QStringLiteral("中档 / 高档阈值"), threshold);
+    }
+    modulationBandLegendLabel_ = new QLabel(bandsBox);
+    modulationBandLegendLabel_->setWordWrap(true);
+    modulationBandLegendLabel_->setTextFormat(Qt::RichText);
+    bandsForm->addRow(modulationBandLegendLabel_);
+    auto* bandsHint = new QLabel(QStringLiteral("各频率独立生成一张图，图内包含三个档位。四步原图计算 B=0.5·hypot(I1−I3,I4−I2)，ROI外为黑色。此步用于确定插值范围，暂不执行插值。"), bandsBox);
+    bandsHint->setWordWrap(true);
+    bandsForm->addRow(bandsHint);
+    enhancementLayout->addWidget(bandsBox);
+    // Use the same absolute-phase method selector as offline reconstruction.
+    phaseEnhancementEditor_ = new PhaseEnhancementEditor(enhancementBox);
+    enhancementLayout->addWidget(phaseEnhancementEditor_);
+    enhancementLayout->addStretch();
+    parameterStack_->addWidget(enhancementBox);
+
+    auto* roiParameters = new QGroupBox(QStringLiteral("ROI选择"), parameterStack_);
+    auto* roiLayout = new QVBoxLayout(roiParameters);
+    roiLayout->setContentsMargins(12, 18, 12, 12);
+    roiLayout->setSpacing(10);
+    selectRoiButton_ = new QPushButton(QStringLiteral("框选当前相机 ROI"), roiParameters);
+    selectRoiButton_->setCheckable(true);
+    selectRoiButton_->setToolTip(QStringLiteral("在预览图上拖框；ROI应用到该相机的全部方向和频率"));
+    clearRoiButton_ = new QPushButton(QStringLiteral("清除当前相机 ROI"), roiParameters);
+    auto* roiButtons = new QHBoxLayout;
+    roiButtons->addWidget(selectRoiButton_);
+    roiButtons->addWidget(clearRoiButton_);
+    roiLayout->addLayout(roiButtons);
+    auto* roiForm = new QFormLayout;
+    roiForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    for (int direction = 0; direction < 2; ++direction) {
+        auto* modulation = new QDoubleSpinBox(roiParameters);
         modulation->setDecimals(2);
         modulation->setRange(0.0, 65535.0);
         modulation->setSingleStep(1.0);
         modulation->setValue(10.0);
         modulation->setSuffix(QStringLiteral(" 灰度级"));
-        modulation->setToolTip(QStringLiteral("任一频率低于该调制度时将像素判为无效"));
+        modulation->setToolTip(QStringLiteral("仅用于生成保留连通域的共同外接矩形；矩形内不逐点调制度判死"));
         modulationSpinBoxes_[direction] = modulation;
 
-        form->addRow(QStringLiteral("投影周期"), periodEditor);
-        form->addRow(QStringLiteral("级次检查"), middleOrderConsistency);
-        form->addRow(QStringLiteral("外差残差"), residualEditor);
-        form->addRow(QStringLiteral("调制度"), modulation);
-        return directionBox;
-    };
+        auto* regionEnabled = new QCheckBox(QStringLiteral("启用区域选择"), roiParameters);
+        regionEnabled->setChecked(true);
+        regionEnabled->setToolTip(QStringLiteral(
+            "各频率按最大8连通域点数的比例删除小域，再取保留域的共同外接矩形和三频交集；双相位先求X/Y交集。关闭时使用手动ROI。"));
+        modulationRegionCheckBoxes_[direction] = regionEnabled;
+        auto* regionEditor = new QWidget(roiParameters);
+        auto* regionLayout = new QHBoxLayout(regionEditor);
+        regionLayout->setContentsMargins(0, 0, 0, 0);
+        regionLayout->addWidget(regionEnabled);
+        regionLayout->addWidget(modulation, 1);
+        roiForm->addRow(direction == 0 ? QStringLiteral("X 调制度区域") : QStringLiteral("Y 调制度区域"), regionEditor);
+    }
+    roiLayout->addLayout(roiForm);
+    auto* componentForm = new QFormLayout;
+    componentForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    componentRelativeSizeSpinBox_ = new QDoubleSpinBox(roiParameters);
+    componentRelativeSizeSpinBox_->setObjectName(QStringLiteral("roiMinimumComponentPercent"));
+    componentRelativeSizeSpinBox_->setDecimals(1);
+    componentRelativeSizeSpinBox_->setRange(0.0, 100.0);
+    componentRelativeSizeSpinBox_->setValue(30.0);
+    componentRelativeSizeSpinBox_->setSingleStep(1.0);
+    componentRelativeSizeSpinBox_->setSuffix(QStringLiteral(" %"));
+    componentRelativeSizeSpinBox_->setToolTip(QStringLiteral("保留点数不少于最大连通域该比例的域，取共同矩形作为ROI。"));
+    componentForm->addRow(QStringLiteral("连通域最小相对点数"), componentRelativeSizeSpinBox_);
+    roiLayout->addLayout(componentForm);
 
-    layout->addWidget(createDirectionBox(
-        0, QStringLiteral("竖条纹 / 投影 X")));
-    projectorYParameterBox_ = createDirectionBox(
-        1, QStringLiteral("横条纹 / 投影 Y"));
-    layout->addWidget(projectorYParameterBox_);
+    roiLayout->addStretch();
+    parameterStack_->addWidget(roiParameters);
+    pointResidualBox_ = new QGroupBox(QStringLiteral("点云二次拟合评价参数"), parameterStack_);
+    auto* pointLayout = new QFormLayout(pointResidualBox_);
+    pointLayout->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    pointWindowSpinBox_ = new QSpinBox(pointResidualBox_);
+    pointWindowSpinBox_->setObjectName(QStringLiteral("pointResidualWindow"));
+    pointWindowSpinBox_->setRange(5, 31);
+    pointWindowSpinBox_->setSingleStep(2);
+    pointWindowSpinBox_->setValue(7);
+    pointWindowSpinBox_->setSuffix(QStringLiteral(" × 7 px"));
+    pointLayout->addRow(QStringLiteral("左图邻域窗口（奇数）"), pointWindowSpinBox_);
+    pointMinimumNeighborsSpinBox_ = new QSpinBox(pointResidualBox_);
+    pointMinimumNeighborsSpinBox_->setObjectName(QStringLiteral("pointResidualMinimumNeighbors"));
+    pointMinimumNeighborsSpinBox_->setRange(12, 48);
+    pointMinimumNeighborsSpinBox_->setValue(20);
+    pointLayout->addRow(QStringLiteral("最少有效邻点"), pointMinimumNeighborsSpinBox_);
+    pointSpatialSigmaSpinBox_ = new QDoubleSpinBox(pointResidualBox_);
+    pointSpatialSigmaSpinBox_->setRange(0.1, 31.0);
+    pointSpatialSigmaSpinBox_->setValue(2.0);
+    pointSpatialSigmaSpinBox_->setSuffix(QStringLiteral(" px"));
+    pointLayout->addRow(QStringLiteral("邻域高斯权重 σ"), pointSpatialSigmaSpinBox_);
+    pointRobustCheckBox_ = new QCheckBox(QStringLiteral("Huber 稳健拟合（2 次重加权）"), pointResidualBox_);
+    pointRobustCheckBox_->setChecked(true);
+    pointLayout->addRow(pointRobustCheckBox_);
+    pointHuberFactorSpinBox_ = new QDoubleSpinBox(pointResidualBox_);
+    pointHuberFactorSpinBox_->setRange(0.1, 10.0);
+    pointHuberFactorSpinBox_->setValue(1.5);
+    pointHuberFactorSpinBox_->setToolTip(QStringLiteral("Huber 截断值 = 系数 × 邻域法向残差加权 RMS；中心点不参与估计。"));
+    pointLayout->addRow(QStringLiteral("Huber 截断系数"), pointHuberFactorSpinBox_);
+    pointColorUpperSpinBox_ = new QDoubleSpinBox(pointResidualBox_);
+    pointColorUpperSpinBox_->setObjectName(QStringLiteral("pointResidualColorUpper"));
+    pointColorUpperSpinBox_->setDecimals(4);
+    pointColorUpperSpinBox_->setRange(0.0001, 10000.0);
+    pointColorUpperSpinBox_->setValue(1.0);
+    pointLayout->addRow(QStringLiteral("残差色标上限（T 的单位）"), pointColorUpperSpinBox_);
+    auto* pointHint = new QLabel(QStringLiteral("左图像素邻域 → 对应 XYZ → 分别拟合二次曲面。排除中心点，计算中心点到预测曲面的法向绝对残差。蓝→红固定范围 0～色标上限，超出显示红色；无效为黑色。\n状态图：黑=无三维点，黄=邻点不足，紫=退化，绿=评价成功。物体边界与大尺度伪影需结合原图判断。"), pointResidualBox_);
+    pointHint->setWordWrap(true);
+    pointLayout->addRow(pointHint);
+    parameterStack_->addWidget(pointResidualBox_);
 
+    layout->addWidget(parameterStack_);
+    return box;
+}
+
+QWidget* DeveloperTestPage::createExecutionPanel(QWidget* parent)
+{
+    auto* box = new QGroupBox(QStringLiteral("执行操作"), parent);
+    auto* layout = new QVBoxLayout(box);
+    layout->setContentsMargins(12, 18, 12, 12);
+    layout->setSpacing(8);
     auto* calculationBox = new QGroupBox(QStringLiteral("单图计算"), box);
     auto* calculationLayout = new QGridLayout(calculationBox);
     calculationLayout->setContentsMargins(10, 17, 10, 10);
@@ -472,14 +621,14 @@ QWidget* DeveloperTestPage::createControlPanel(QWidget* parent)
         QStringLiteral(
             "<b>绝对相位：</b>先对 T1/T2/T3 各自的四步图计算 "
             "C=I1-I3、S=I4-I2、φ=atan2(S,C)，再用三个投影周期进行外差展开。"
-            "调制度不足、T2 级次不一致或回代圆周残差超限的像素会按当前选项判为无效；"
+            "启用区域选择时，各频率先按最大8连通域点数的比例删除小域，取保留域共同矩形的三频交集，双相位再取X/Y交集；矩形内不逐点调制度判死。T2级次不一致或回代圆周残差超限时按选项判无效；"
             "最终将投影坐标换算为合成周期 L=lcm(T1,T2,T3) 内的绝对相位。"));
     setCalculationHelp(
         wrappedPhaseButton_,
         QStringLiteral(
             "<b>包裹相位：</b>C=I1-I3，S=I4-I2，"
             "φ(x,y)=atan2(S,C)，并映射到 [0,2π)。"
-            "调制度 B 低于当前阈值的像素记为无效。每个频率分别输出一张。"));
+            "按所选顺序的SWT/TV/BM3D/WFF增强C/S，最后用atan2合成相位。在最终矩形内计算全部像素，每个频率分别输出一张。"));
     setCalculationHelp(
         averageIntensityButton_,
         QStringLiteral(
@@ -489,17 +638,17 @@ QWidget* DeveloperTestPage::createControlPanel(QWidget* parent)
         cosineComponentButton_,
         QStringLiteral(
             "<b>余弦分量：</b>C(x,y)=I1-I3。"
-            "它是四步相移相量的余弦轴分量，每个频率分别输出一张。"));
+            "原始分量进入所选顺序的SWT/TV/BM3D/WFF完整增强流程后，展示最终C。归一化滤波后还原输入幅度。每个频率分别输出一张。"));
     setCalculationHelp(
         sineComponentButton_,
         QStringLiteral(
             "<b>正交分量：</b>S(x,y)=I4-I2。"
-            "它是四步相移相量的正交轴分量，每个频率分别输出一张。"));
+            "原始分量进入所选顺序的SWT/TV/BM3D/WFF完整增强流程后，展示最终S。归一化滤波后还原输入幅度。每个频率分别输出一张。"));
     setCalculationHelp(
         modulationButton_,
         QStringLiteral(
             "<b>调制度：</b>B(x,y)=0.5×sqrt(C²+S²)，"
-            "其中 C=I1-I3、S=I4-I2。每个频率分别输出一张。"));
+            "其中 C=I1-I3、S=I4-I2，A/B保留原始四步图计算值。每个频率分别输出一张。"));
     setCalculationHelp(
         residualButton_,
         QStringLiteral(
@@ -521,13 +670,30 @@ QWidget* DeveloperTestPage::createControlPanel(QWidget* parent)
     calculationLayout->addWidget(normalizedResidualButton_, 4, 0, 1, 2);
     layout->addWidget(calculationBox);
 
+    modulationBandsButton_ = new QPushButton(QStringLiteral("生成 T1/T2/T3 三色图"), box);
+    modulationBandsButton_->setObjectName(QStringLiteral("generateModulationBands"));
+    modulationBandsButton_->setToolTip(QStringLiteral("同一张调制度图按两个阈值标注红/黄/绿三个档位。只使用手动ROI；不按调制度裁剪，不滤波，不插值。"));
+    layout->addWidget(modulationBandsButton_);
+    pointResidualButton_ = new QPushButton(QStringLiteral("计算点云二次拟合残差"), box);
+    pointResidualButton_->setObjectName(QStringLiteral("computePointCloudResidual"));
+    layout->addWidget(pointResidualButton_);
+    automaticTuningButton_ = new QPushButton(QStringLiteral("一键调参并导出排名 CSV"), box);
+    automaticTuningButton_->setObjectName(QStringLiteral("automaticPhaseTuning"));
+    layout->addWidget(automaticTuningButton_);
+    saveCurrentButton_ = new QPushButton(QStringLiteral("保存当前显示图"), box);
+    saveCurrentButton_->setToolTip(QStringLiteral("保存当前正在预览的原图或计算结果"));
+    saveAllButton_ = new QPushButton(QStringLiteral("保存全部计算结果"), box);
+    auto* saveRow = new QHBoxLayout;
+    saveRow->addWidget(saveCurrentButton_);
+    saveRow->addWidget(saveAllButton_);
+    layout->addLayout(saveRow);
+
     auto* hint = new QLabel(
-        QStringLiteral("先显示原图并框选 ROI，再选择相机和方向。绝对相位由 12 张图生成 1 张；其余按钮分别由每个频率的 4 张图生成 1 张，因此一次生成 T1/T2/T3 共 3 张。A=(I1+I2+I3+I4)/4，C=I1-I3，S=I4-I2，B=0.5·sqrt(C²+S²)，r=(I1+I3)-(I2+I4)，归一化残差为 r/A。本页计算不进入离线测量流程。"),
+        QStringLiteral("先显示原图并框选 ROI，再选择相机和方向。绝对相位由 12 张图生成 1 张；C/S展示完整增强流程的输出，包裹相位由增强后C/S合成；A/B保留原始值。其余按钮分别由每个频率的 4 张图生成 1 张，因此一次生成 T1/T2/T3 共 3 张。A=(I1+I2+I3+I4)/4，C=I1-I3，S=I4-I2，B=0.5·sqrt(C²+S²)，r=(I1+I3)-(I2+I4)，归一化残差为 r/A。本页计算不进入离线测量流程。"),
         box);
     hint->setWordWrap(true);
     hint->setStyleSheet(QStringLiteral("color: #52606d; line-height: 1.5;"));
     layout->addWidget(hint);
-    layout->addStretch();
     return box;
 }
 
@@ -538,36 +704,47 @@ QWidget* DeveloperTestPage::createDisplayPanel(QWidget* parent)
     layout->setContentsMargins(16, 20, 16, 16);
     layout->setSpacing(12);
 
-    auto* toolbar = new QHBoxLayout;
+    auto* toolbar = new QGridLayout;
     toolbar->setSpacing(8);
     mapCombo_ = new QComboBox(box);
-    mapCombo_->setMinimumWidth(230);
+    mapCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    mapCombo_->setMinimumContentsLength(12);
     fitButton_ = new QPushButton(QStringLiteral("适应窗口"), box);
-    selectRoiButton_ = new QPushButton(QStringLiteral("框选当前相机 ROI"), box);
-    selectRoiButton_->setCheckable(true);
-    selectRoiButton_->setToolTip(
-        QStringLiteral("在当前相位图上拖框；ROI 将应用到该相机的全部方向和频率"));
-    clearRoiButton_ = new QPushButton(QStringLiteral("清除当前相机 ROI"), box);
-    saveCurrentButton_ = new QPushButton(QStringLiteral("保存当前显示图"), box);
-    saveCurrentButton_->setToolTip(
-        QStringLiteral("保存当前正在预览的原图、计算结果或图像差分结果"));
-    saveAllButton_ = new QPushButton(QStringLiteral("保存全部"), box);
-    toolbar->addWidget(mapCombo_);
-    toolbar->addWidget(fitButton_);
-    toolbar->addStretch();
-    toolbar->addWidget(selectRoiButton_);
-    toolbar->addWidget(clearRoiButton_);
-    toolbar->addWidget(saveCurrentButton_);
-    toolbar->addWidget(saveAllButton_);
+    fftButton_ = new QPushButton(QStringLiteral("当前图像 FFT · X/Y"), box);
+    fftButton_->setObjectName(QStringLiteral("analyzeCurrentImageFft"));
+    fftButton_->setToolTip(QStringLiteral("对当前原图或计算图的原始数值做二维FFT，再沿另一频率轴求和，显示X/Y两张功率谱曲线。框选ROI时分析ROI，否则分析完整数值区域"));
+    cameraSideCombo_ = new QComboBox(box);
+    cameraSideCombo_->setObjectName(QStringLiteral("diagnosticCameraSide"));
+    cameraSideCombo_->addItems({QStringLiteral("左相机 L"), QStringLiteral("右相机 R")});
+    directionCombo_ = new QComboBox(box);
+    directionCombo_->setObjectName(QStringLiteral("diagnosticDirection"));
+    directionCombo_->addItems({QStringLiteral("投影 X / 竖条纹"), QStringLiteral("投影 Y / 横条纹")});
+    frequencyCombo_ = new QComboBox(box);
+    frequencyCombo_->setObjectName(QStringLiteral("diagnosticFrequency"));
+    frequencyCombo_->addItems({QStringLiteral("频率 T1"), QStringLiteral("频率 T2"), QStringLiteral("频率 T3")});
+    phaseStepCombo_ = new QComboBox(box);
+    phaseStepCombo_->addItems({QStringLiteral("相移步 I1"), QStringLiteral("相移步 I2"), QStringLiteral("相移步 I3"), QStringLiteral("相移步 I4")});
+    showSourceButton_ = new QPushButton(QStringLiteral("显示当前原图"), box);
+    toolbar->addWidget(cameraSideCombo_, 0, 0);
+    toolbar->addWidget(directionCombo_, 0, 1);
+    toolbar->addWidget(frequencyCombo_, 1, 0);
+    toolbar->addWidget(phaseStepCombo_, 1, 1);
+    toolbar->addWidget(showSourceButton_, 2, 0);
+    toolbar->addWidget(fitButton_, 2, 1);
+    toolbar->addWidget(mapCombo_, 3, 0, 1, 2);
+    toolbar->addWidget(fftButton_, 4, 0, 1, 2);
+    toolbar->setColumnStretch(0, 1);
+    toolbar->setColumnStretch(1, 1);
     layout->addLayout(toolbar);
 
     imageView_ = new ImageView(box);
+    imageView_->setObjectName(QStringLiteral("previewCanvas"));
     imageView_->setPlaceholderText(
         QStringLiteral("生成后在这里显示包裹相位或绝对投影坐标伪彩图\n无效像素显示为黑色"));
     layout->addWidget(imageView_, 1);
 
     mapInfoLabel_ = new QLabel(
-        QStringLiteral("尚未生成相位图。"), box);
+        QStringLiteral("尚未加载图像。"), box);
     mapInfoLabel_->setWordWrap(true);
     mapInfoLabel_->setStyleSheet(QStringLiteral("color: #52606d;"));
     layout->addWidget(mapInfoLabel_);
@@ -576,17 +753,53 @@ QWidget* DeveloperTestPage::createDisplayPanel(QWidget* parent)
 
 void DeveloperTestPage::connectUi()
 {
+    connect(inputModeButton_, &QPushButton::toggled, this, [this](bool) { switchInputMode(); });
+    connect(parameterModeCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
+            parameterStack_, &QStackedWidget::setCurrentIndex);
+    connect(imageList_, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (row < 0 || !imagesLoaded_ || computationRunning_) return;
+        const QSignalBlocker directionBlocker(directionCombo_);
+        const QSignalBlocker frequencyBlocker(frequencyCombo_);
+        const QSignalBlocker stepBlocker(phaseStepCombo_);
+        const int groupSize = phaseInputMode() ? 3 : 12;
+        directionCombo_->setCurrentIndex(dualPhaseMode() ? (row < groupSize ? 1 : 0) : 0);
+        frequencyCombo_->setCurrentIndex((row % groupSize) / (phaseInputMode() ? 1 : 4));
+        phaseStepCombo_->setCurrentIndex(phaseInputMode() ? 0 : row % 4);
+        showSourceImage();
+        updateAvailableActions();
+    });
+    connect(pointResidualButton_, &QPushButton::clicked, this, &DeveloperTestPage::computePointResidual);
+    connect(automaticTuningButton_, &QPushButton::clicked, this, &DeveloperTestPage::runAutomaticTuning);
+    connect(fftButton_, &QPushButton::clicked, this, &DeveloperTestPage::analyzeCurrentImageFft);
+    connect(calibrationBrowseButton_, &QPushButton::clicked, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("选择双目标定文件"),
+            calibrationEdit_->text(), QStringLiteral("OpenCV 标定 (*.xml *.yml *.yaml);;所有文件 (*)"));
+        if (!path.isEmpty()) calibrationEdit_->setText(path);
+    });
+    const auto invalidatePointResidual = [this]() {
+        clearPhaseMaps(QStringLiteral("重建或评价参数已改变，请重新计算点云残差。"), true);
+    };
+    connect(calibrationEdit_, &QLineEdit::textChanged, this, invalidatePointResidual);
+    connect(subpixelMethodCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+        [this, invalidatePointResidual](int) { updateAvailableActions(); invalidatePointResidual(); });
+    disparityPlaneEditor_->onChanged(invalidatePointResidual);
+    for (auto* spin : matchingRadiusSpinBoxes_)
+        connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, invalidatePointResidual);
+    for (auto* spin : {epipolarRadiusSpinBox_, pointSpatialSigmaSpinBox_, pointHuberFactorSpinBox_, pointColorUpperSpinBox_})
+        connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, invalidatePointResidual);
+    connect(pointMinimumNeighborsSpinBox_, QOverload<int>::of(&QSpinBox::valueChanged), this, invalidatePointResidual);
+    connect(pointRobustCheckBox_, &QCheckBox::toggled, this, invalidatePointResidual);
+    connect(pointWindowSpinBox_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this, invalidatePointResidual](int size) {
+        if (size % 2 == 0) { pointWindowSpinBox_->setValue(size + 1); return; }
+        pointWindowSpinBox_->setSuffix(QStringLiteral(" × %1 px").arg(size));
+        pointMinimumNeighborsSpinBox_->setMaximum(size * size - 1);
+        invalidatePointResidual();
+    });
+    phaseEnhancementEditor_->onChanged([this]() {
+        clearPhaseMaps(QStringLiteral("相位增强参数已改变，请重新计算"));
+    });
     connect(selectDataDirectoryButton_, &QPushButton::clicked,
             this, &DeveloperTestPage::selectDataDirectory);
-    for (int imageIndex = 0; imageIndex < 2; ++imageIndex) {
-        connect(selectDifferenceImageButtons_[imageIndex],
-                &QPushButton::clicked,
-                this, [this, imageIndex]() {
-                    selectDifferenceImage(imageIndex);
-                });
-    }
-    connect(computeDifferenceButton_, &QPushButton::clicked,
-            this, &DeveloperTestPage::computeImageDifference);
     connect(phaseModeButton_, &QPushButton::toggled,
             this, [this](bool) {
                 clearPhaseMaps(QStringLiteral("输出方式已改变，请重新生成。"));
@@ -614,6 +827,12 @@ void DeveloperTestPage::connectUi()
             this, [this]() {
                 computeDiagnosticMap(DiagnosticMapKind::Modulation);
             });
+    connect(modulationBandsButton_, &QPushButton::clicked, this, [this]() {
+        computeDiagnosticMap(DiagnosticMapKind::ModulationBands);
+    });
+    for (auto* threshold : modulationBandThresholdSpinBoxes_)
+        connect(threshold, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                [this](double) { updateModulationBandControls(); });
     connect(residualButton_, &QPushButton::clicked,
             this, [this]() {
                 computeDiagnosticMap(DiagnosticMapKind::Residual);
@@ -674,6 +893,8 @@ void DeveloperTestPage::connectUi()
             clearPhaseMaps(QStringLiteral("解算参数已改变，请重新生成。"));
         }
     };
+    connect(componentRelativeSizeSpinBox_, qOverload<double>(&QDoubleSpinBox::valueChanged),
+            this, [invalidateForParameterChange](double) { invalidateForParameterChange(); });
     for (int direction = 0; direction < 2; ++direction) {
         connect(middleOrderConsistencyCheckBoxes_[direction],
                 &QCheckBox::toggled,
@@ -692,6 +913,13 @@ void DeveloperTestPage::connectUi()
                     residualSpinBoxes_[direction]->setEnabled(
                         enabled && !computationRunning_
                         && (direction == 0 || dualPhaseMode()));
+                    invalidateForParameterChange();
+                });
+        connect(modulationRegionCheckBoxes_[direction], &QCheckBox::toggled,
+                this, [this, direction, invalidateForParameterChange](bool enabled) {
+                    modulationSpinBoxes_[direction]->setEnabled(
+                        enabled && !computationRunning_ && (direction == 0 || dualPhaseMode()));
+                    updateAvailableActions();
                     invalidateForParameterChange();
                 });
         connect(modulationSpinBoxes_[direction],
@@ -722,152 +950,6 @@ void DeveloperTestPage::selectDataDirectory()
     }
 }
 
-void DeveloperTestPage::selectDifferenceImage(int imageIndex)
-{
-    if (imageIndex < 0 || imageIndex >= 2 || computationRunning_) {
-        return;
-    }
-
-    QString startPath = differenceImageEdits_[imageIndex]->text();
-    if (startPath.isEmpty()) {
-        startPath = differenceImageEdits_[1 - imageIndex]->text();
-    }
-    if (startPath.isEmpty()) {
-        startPath = dataDirectoryEdit_->text();
-    }
-    if (startPath.isEmpty()) {
-        startPath = QDir::homePath();
-    } else if (QFileInfo(startPath).isFile()) {
-        startPath = QFileInfo(startPath).absolutePath();
-    }
-
-    const QString path = QFileDialog::getOpenFileName(
-        this,
-        imageIndex == 0 ? QStringLiteral("选择差分图像 A")
-                        : QStringLiteral("选择差分图像 B"),
-        startPath,
-        QStringLiteral("图像文件 (*.bmp *.png *.jpg *.jpeg *.tif *.tiff);;所有文件 (*.*)"));
-    if (path.isEmpty()) {
-        return;
-    }
-
-    differenceImageEdits_[imageIndex]->setText(
-        QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()));
-    summaryLabel_->setText(
-        QStringLiteral("状态：已选择差分图像 %1；选择两张同尺寸图像后点击“计算绝对差分”。")
-            .arg(imageIndex == 0 ? QStringLiteral("A") : QStringLiteral("B")));
-    updateAvailableActions();
-}
-
-void DeveloperTestPage::computeImageDifference()
-{
-    if (computationRunning_
-        || differenceImageEdits_[0]->text().isEmpty()
-        || differenceImageEdits_[1]->text().isEmpty()) {
-        return;
-    }
-
-    const QString firstPath = differenceImageEdits_[0]->text();
-    const QString secondPath = differenceImageEdits_[1]->text();
-    computationRunning_ = true;
-    updateAvailableActions();
-    summaryLabel_->setText(QStringLiteral("状态：正在计算两张图像的绝对差分……"));
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-
-    QImageReader firstReader(firstPath);
-    firstReader.setAutoTransform(true);
-    const QImage firstImage = firstReader.read();
-    QImageReader secondReader(secondPath);
-    secondReader.setAutoTransform(true);
-    const QImage secondImage = secondReader.read();
-
-    QString errorMessage;
-    if (firstImage.isNull()) {
-        errorMessage = QStringLiteral("无法读取图像 A：%1")
-                           .arg(firstReader.errorString());
-    } else if (secondImage.isNull()) {
-        errorMessage = QStringLiteral("无法读取图像 B：%1")
-                           .arg(secondReader.errorString());
-    } else if (firstImage.size() != secondImage.size()) {
-        errorMessage = QStringLiteral(
-            "两张图像尺寸不同：A 为 %1 × %2，B 为 %3 × %4。")
-                           .arg(firstImage.width())
-                           .arg(firstImage.height())
-                           .arg(secondImage.width())
-                           .arg(secondImage.height());
-    }
-    if (!errorMessage.isEmpty()) {
-        QApplication::restoreOverrideCursor();
-        computationRunning_ = false;
-        updateAvailableActions();
-        summaryLabel_->setText(
-            QStringLiteral("状态：图像差分失败。%1").arg(errorMessage));
-        QMessageBox::warning(this, QStringLiteral("图像差分失败"), errorMessage);
-        return;
-    }
-
-    const bool preserve16Bit
-        = firstImage.format() == QImage::Format_Grayscale16
-          && secondImage.format() == QImage::Format_Grayscale16;
-    const QImage::Format grayscaleFormat = preserve16Bit
-        ? QImage::Format_Grayscale16 : QImage::Format_Grayscale8;
-    const QImage firstGrayscale = firstImage.convertToFormat(grayscaleFormat);
-    const QImage secondGrayscale = secondImage.convertToFormat(grayscaleFormat);
-    std::vector<float> differenceValues(
-        static_cast<std::size_t>(firstImage.width()) * firstImage.height());
-    for (int y = 0; y < firstImage.height(); ++y) {
-        if (preserve16Bit) {
-            const auto* firstRow = reinterpret_cast<const std::uint16_t*>(
-                firstGrayscale.constScanLine(y));
-            const auto* secondRow = reinterpret_cast<const std::uint16_t*>(
-                secondGrayscale.constScanLine(y));
-            for (int x = 0; x < firstImage.width(); ++x) {
-                differenceValues[static_cast<std::size_t>(y)
-                                 * firstImage.width() + x]
-                    = static_cast<float>(std::abs(
-                        static_cast<int>(firstRow[x])
-                        - static_cast<int>(secondRow[x])));
-            }
-        } else {
-            const uchar* firstRow = firstGrayscale.constScanLine(y);
-            const uchar* secondRow = secondGrayscale.constScanLine(y);
-            for (int x = 0; x < firstImage.width(); ++x) {
-                differenceValues[static_cast<std::size_t>(y)
-                                 * firstImage.width() + x]
-                    = static_cast<float>(std::abs(
-                        static_cast<int>(firstRow[x])
-                        - static_cast<int>(secondRow[x])));
-            }
-        }
-    }
-
-    const QString firstName = QFileInfo(firstPath).fileName();
-    const QString secondName = QFileInfo(secondPath).fileName();
-    DisplayMap differenceMap = makeDisplayMap(
-        QStringLiteral("图像差分 |A-B| · %1 ↔ %2")
-            .arg(firstName, secondName),
-        QStringLiteral("image_absolute_difference"),
-        DisplayMapKind::GrayscaleZeroBased,
-        QStringLiteral("灰度级"),
-        -1,
-        firstImage.width(),
-        firstImage.height(),
-        0,
-        0,
-        firstImage.width(),
-        firstImage.height(),
-        std::move(differenceValues));
-    differenceMap.phaseDependent = false;
-    const int displayedMapIndex = storeDisplayMap(std::move(differenceMap));
-
-    QApplication::restoreOverrideCursor();
-    computationRunning_ = false;
-    updateAvailableActions();
-    summaryLabel_->setText(
-        QStringLiteral("状态：已生成 %1；可点击“保存当前显示图”导出 PNG 与浮点 TIFF。")
-            .arg(displayMaps_[displayedMapIndex].name));
-}
-
 bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
 {
     const QDir rootDirectory(rootPath);
@@ -886,8 +968,19 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
     std::array<QString, kMaximumImageCount> rightNames;
     int leftCount = 0;
     int rightCount = 0;
+    std::array<cv::Mat, 6> leftPhases, rightPhases;
+    phase_input::Regions leftRegions, rightRegions;
+    int ignoredLeft = 0, ignoredRight = 0;
     QString errorMessage;
-    if (!readCameraImages(leftPath, QStringLiteral("左相机 L"),
+    if (phaseInputMode()) {
+        if (!phase_input::readCamera(leftPath, QStringLiteral("左相机L"), &leftPhases, &leftImages, &leftNames, &leftCount, &ignoredLeft, &errorMessage, &leftRegions)
+            || !phase_input::readCamera(rightPath, QStringLiteral("右相机R"), &rightPhases, &rightImages, &rightNames, &rightCount, &ignoredRight, &errorMessage, &rightRegions)
+            || leftCount != rightCount) {
+            if (errorMessage.isEmpty()) errorMessage = QStringLiteral("左右TIFF必须都有3张或都有6张，避免方向对应错误。");
+            QMessageBox::warning(this, QStringLiteral("无法读取相位"), errorMessage);
+            return false;
+        }
+    } else if (!readCameraImages(leftPath, QStringLiteral("左相机 L"),
                           &leftImages, &leftNames, &leftCount, &errorMessage)
         || !readCameraImages(rightPath, QStringLiteral("右相机 R"),
                              &rightImages, &rightNames, &rightCount,
@@ -895,17 +988,11 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
         QMessageBox::warning(this, QStringLiteral("无法读取图像"), errorMessage);
         return false;
     }
-    if (leftImages.front().size() != rightImages.front().size()) {
-        QMessageBox::warning(
-            this, QStringLiteral("无法读取图像"),
-            QStringLiteral("左右相机图像尺寸不一致：L 为 %1 × %2，R 为 %3 × %4。")
-                .arg(leftImages.front().width())
-                .arg(leftImages.front().height())
-                .arg(rightImages.front().width())
-                .arg(rightImages.front().height()));
-        return false;
-    }
 
+
+    leftPhaseRegions_ = leftRegions; rightPhaseRegions_ = rightRegions;
+    leftPhases_ = std::move(leftPhases);
+    rightPhases_ = std::move(rightPhases);
     leftImages_ = std::move(leftImages);
     rightImages_ = std::move(rightImages);
     loadedImageCount_ = std::min(leftCount, rightCount);
@@ -915,14 +1002,70 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
     dataDirectoryEdit_->setText(
         QDir::toNativeSeparators(rootDirectory.absolutePath()));
     dataStatusLabel_->setText(
-        QStringLiteral("左右共同可用前 %1 张，尺寸 %2 × %3；当前模式需要每侧 %4 张。")
+        QStringLiteral("每侧共同可用 %1 张，L %2×%3；当前模式需要每侧 %4 张，R %5×%6。")
             .arg(loadedImageCount_)
             .arg(leftImages_.front().width())
             .arg(leftImages_.front().height())
-            .arg(requiredImageCount()));
-    clearPhaseMaps(QStringLiteral("图像数据已加载，请先在原图上框选 ROI，再点击一个按钮计算对应图像。"));
+            .arg(requiredImageCount()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
+    displayMaps_.clear();
+    clearPhaseMaps(QStringLiteral("图像数据已加载，可框选ROI，再计算对应图像。"));
+    if (ignoredLeft || ignoredRight) setStatus(QStringLiteral("已忽略多余TIFF：L %1张，R %2张。").arg(ignoredLeft).arg(ignoredRight));
+    updateModeUi();
     showSourceImage();
     updateAvailableActions();
+    return true;
+}
+
+bool DeveloperTestPage::calculationRegion(
+    int cameraSide, QRect* region, QString* errorMessage) const
+{
+    const auto& source = cameraSide == 0 ? leftImages_ : rightImages_;
+    const QRect manual = cameraRois_[cameraSide].isValid()
+        ? cameraRois_[cameraSide]
+        : QRect(0, 0, source.front().width(), source.front().height());
+    if (phaseInputMode()) {
+        cv::Rect actual; QString error;
+        if (!phase_input::calculationRegion(cameraSide == 0 ? leftPhaseRegions_ : rightPhaseRegions_,
+                loadedImageCount_, dualPhaseMode(), cv::Rect(manual.x(), manual.y(), manual.width(), manual.height()),
+                &actual, &error)) {
+            if (errorMessage) *errorMessage = error;
+            return false;
+        }
+        *region = QRect(actual.x, actual.y, actual.width, actual.height);
+        return true;
+    }
+    const int directionCount = dualPhaseMode() ? 2 : 1;
+    std::array<ThreeFrequencyFourStepImages::DirectionGroup, 2> images;
+    std::array<ThreeFrequencyFourStepDirectionOptions, 2> options;
+    for (int direction = 0; direction < directionCount; ++direction) {
+        options[direction].enableModulationRegionSelection
+            = modulationRegionCheckBoxes_[direction]->isChecked();
+        options[direction].modulationRegionThreshold
+            = modulationSpinBoxes_[direction]->value();
+        options[direction].minimumComponentRelativeSize = componentRelativeSizeSpinBox_->value() / 100.0;
+        if (!options[direction].enableModulationRegionSelection) {
+            continue;
+        }
+        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
+            for (int step = 0; step < kPhaseStepCount; ++step) {
+                const int index = threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * kImageCountPerDirection
+                    + frequency * kPhaseStepCount + step;
+                images[direction][frequency][step] = copyToOpenCvGrayscale(source[index]);
+            }
+        }
+    }
+    cv::Rect selected;
+    std::string error;
+    if (!modulation_region::selectCalculationRegion(
+            images, cv::Rect(manual.x(), manual.y(), manual.width(), manual.height()),
+            options, directionCount, cameraSide == 0 ? "左相机" : "右相机",
+            &selected, &error)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = QString::fromUtf8(error.c_str());
+        }
+        return false;
+    }
+    *region = QRect(selected.x, selected.y, selected.width, selected.height);
     return true;
 }
 
@@ -938,16 +1081,16 @@ void DeveloperTestPage::computePhaseMaps()
     selectRoiButton_->setChecked(false);
     computationRunning_ = true;
     updateAvailableActions();
-    summaryLabel_->setText(
+    setStatus(
         QStringLiteral("状态：CUDA 正在解算各频率包裹相位与绝对投影坐标图……"));
     QApplication::setOverrideCursor(Qt::WaitCursor);
     QElapsedTimer timer;
     timer.start();
 
     ThreeFrequencyFourStepImages images;
-    for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
+    if (!phaseInputMode()) for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
         for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
-            const int imageIndex = sourceDirection * kImageCountPerDirection
+            const int imageIndex = threeFrequencyFourStepInputGroup(sourceDirection, dualPhaseMode()) * kImageCountPerDirection
                 + frequency * kPhaseStepCount + phaseStep;
             images.left[0][frequency][phaseStep]
                 = copyToOpenCvGrayscale(leftImages_[imageIndex]);
@@ -955,29 +1098,43 @@ void DeveloperTestPage::computePhaseMaps()
                 = copyToOpenCvGrayscale(rightImages_[imageIndex]);
         }
     }
-    if (cameraRois_[0].isValid()) {
-        const QRect& roi = cameraRois_[0];
-        images.leftRoi = cv::Rect(roi.x(), roi.y(), roi.width(), roi.height());
+    if (phaseInputMode()) {
+        images.inputKind = ThreeFrequencyInputKind::WrappedPhase;
+        for (int f = 0; f < 3; ++f) {
+            const int index = phase_input::index(sourceDirection, f, loadedImageCount_);
+            images.left[0][f][0] = leftPhases_[index]; images.right[0][f][0] = rightPhases_[index];
+        }
     }
-    if (cameraRois_[1].isValid()) {
-        const QRect& roi = cameraRois_[1];
-        images.rightRoi = cv::Rect(roi.x(), roi.y(), roi.width(), roi.height());
+    std::array<QRect, 2> calculationRois;
+    QString regionError;
+    for (int side = 0; side < 2; ++side) {
+        if (!calculationRegion(side, &calculationRois[side], &regionError)) {
+            QApplication::restoreOverrideCursor();
+            computationRunning_ = false;
+            setStatus(QStringLiteral("状态：区域选择失败。%1").arg(regionError));
+            QMessageBox::warning(this, QStringLiteral("区域选择失败"), regionError);
+            updateAvailableActions();
+            return;
+        }
     }
+    images.leftRoi = cv::Rect(calculationRois[0].x(), calculationRois[0].y(),
+                              calculationRois[0].width(), calculationRois[0].height());
+    images.rightRoi = cv::Rect(calculationRois[1].x(), calculationRois[1].y(),
+                               calculationRois[1].width(), calculationRois[1].height());
 
     ThreeFrequencyFourStepOptions options;
     options.matchingMode = ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
-    options.enableWrappedPhaseGaussianFilter = false;
+    options.phaseEnhancement = phaseEnhancementEditor_->options();
     options.directions[0].fringePeriods = fringePeriods(sourceDirection);
+    options.fringeOrientations[0] = sourceDirection == 0
+        ? FringeOrientation::Vertical : FringeOrientation::Horizontal;
     options.directions[0].rejectInconsistentMiddleFrequencyOrder
         = middleOrderConsistencyCheckBoxes_[sourceDirection]->isChecked();
     options.directions[0].enableHeterodyneResidualRejection
         = residualCheckBoxes_[sourceDirection]->isChecked();
     options.directions[0].maximumHeterodyneResidualRadians
         = residualSpinBoxes_[sourceDirection]->value();
-    options.directions[0].minimumModulationBeforeFilter
-        = modulationSpinBoxes_[sourceDirection]->value();
-    options.directions[0].minimumModulationAfterFilter
-        = modulationSpinBoxes_[sourceDirection]->value();
+    options.directions[0].enableModulationRegionSelection = false;
 
     ThreeFrequencyFourStepProjectorCoordinateResult result;
     std::string errorMessage;
@@ -988,7 +1145,7 @@ void DeveloperTestPage::computePhaseMaps()
     computationRunning_ = false;
     if (!succeeded) {
         const QString message = QString::fromUtf8(errorMessage.c_str());
-        summaryLabel_->setText(
+        setStatus(
             QStringLiteral("状态：相位图生成失败。%1").arg(message));
         QMessageBox::warning(
             this, QStringLiteral("生成相位图失败"), message);
@@ -1009,8 +1166,9 @@ void DeveloperTestPage::computePhaseMaps()
     const QString fileDirectionNames[] = {
         QStringLiteral("projector_x"), QStringLiteral("projector_y")
     };
-    const int fullWidth = leftImages_.front().width();
-    const int fullHeight = leftImages_.front().height();
+    const auto& previewImages = cameraSide == 0 ? leftImages_ : rightImages_;
+    const int fullWidth = previewImages.front().width();
+    const int fullHeight = previewImages.front().height();
     auto& coordinateSource = result.maps[cameraSide][0];
     const std::array<int, 3> periods = fringePeriods(sourceDirection);
     const long long combinedPeriod = std::lcm(
@@ -1026,7 +1184,7 @@ void DeveloperTestPage::computePhaseMaps()
         }
     }
     const int displayedMapIndex = storeDisplayMap(makeDisplayMap(
-        QStringLiteral("%1 · %2 · 绝对相位（12 张三频融合，合成周期 %3）")
+        QStringLiteral("%1 · %2 · 绝对相位（三频融合，合成周期 %3）")
             .arg(cameraNames[cameraSide], directionNames[sourceDirection])
             .arg(combinedPeriod),
         QStringLiteral("%1_%2_absolute_phase")
@@ -1041,16 +1199,417 @@ void DeveloperTestPage::computePhaseMaps()
         coordinateSource.width,
         coordinateSource.height,
         std::move(coordinateSource.values)));
-    summaryLabel_->setText(
+    setStatus(
         QStringLiteral("状态：已生成 %1，耗时 %2 ms。")
             .arg(displayMaps_[displayedMapIndex].name)
             .arg(timer.elapsed()));
 }
 
+void DeveloperTestPage::runAutomaticTuning()
+{
+    if (phaseInputMode()) return;
+    if (tuningCancellation_) {
+        tuningCancellation_->store(true);
+        automaticTuningButton_->setEnabled(false);
+        setStatus(QStringLiteral("状态：停止请求已提交，当前计算结束后导出全部已采样参数。"));
+        return;
+    }
+    if (computationRunning_ || !imagesLoaded_ || loadedImageCount_ < requiredImageCount()) return;
+    const auto config = phase_tuning::kConfiguration;
+    std::string error;
+    if (!phase_tuning::validate(config, &error)) {
+        setStatus(QStringLiteral("状态：调参文件头部配置无效：%1").arg(QString::fromUtf8(error.c_str()))); return;
+    }
+    const QString calibration = calibrationEdit_->text().trimmed();
+    if (!QFileInfo(calibration).isFile() || !cameraRois_[0].isValid() || !cameraRois_[1].isValid()) {
+        setStatus(QStringLiteral("状态：请先选择标定文件，并分别手动框选左右相机 ROI。")); return;
+    }
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("保存全部采样参数排名"),
+        QDir(dataDirectoryEdit_->text()).filePath(QStringLiteral("phase_tuning_%1.csv")
+            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")))), QStringLiteral("CSV (*.csv)"));
+    if (path.isEmpty()) return;
+    QSaveFile probe(path);
+    if (!probe.open(QIODevice::WriteOnly)) { setStatus(QStringLiteral("状态：CSV 路径不可写：%1").arg(probe.errorString())); return; }
+    probe.cancelWriting();
+
+    ThreeFrequencyFourStepImages images;
+    ThreeFrequencyFourStepOptions options;
+    const bool dual = dualPhaseMode();
+    options.matchingMode = dual ? ThreeFrequencyFourStepMatchingMode::DualPhase : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
+    options.subpixelMethod = static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt());
+    options.disparityPlane = disparityPlaneEditor_->options();
+    options.epipolarSearchRadiusPixels = epipolarRadiusSpinBox_->value();
+    QJsonObject context{{QStringLiteral("data_directory"), QFileInfo(dataDirectoryEdit_->text()).absoluteFilePath()},
+        {QStringLiteral("calibration"), QFileInfo(calibration).absoluteFilePath()},
+        {QStringLiteral("matching_mode"), dual ? QStringLiteral("dual_phase") : QStringLiteral("phase_epipolar")},
+        {QStringLiteral("subpixel_method"), int(options.subpixelMethod)},
+        {QStringLiteral("epipolar_radius"), options.epipolarSearchRadiusPixels},
+        {QStringLiteral("created"), QDateTime::currentDateTime().toString(Qt::ISODate)},
+        {QStringLiteral("baseline"), hasPhaseEnhancement(config.baselineEnhancement)
+            ? QStringLiteral("configured_enhancement") : QStringLiteral("all_enhancement_disabled")}};
+    const auto& joint = options.disparityPlane;
+    context.insert(QStringLiteral("disparity_plane"), QJsonObject{
+        {QStringLiteral("window"), joint.windowSize}, {QStringLiteral("minimum_support"), joint.minimumSupport},
+        {QStringLiteral("spatial_sigma"), joint.spatialSigmaPixels}, {QStringLiteral("interpolation"), int(joint.interpolation)},
+        {QStringLiteral("huber_enabled"), joint.enableHuber}, {QStringLiteral("huber_delta"), joint.huberDelta},
+        {QStringLiteral("scale_x"), joint.residualScale[0]}, {QStringLiteral("scale_y"), joint.residualScale[1]},
+        {QStringLiteral("maximum_iterations"), joint.maximumIterations},
+        {QStringLiteral("maximum_center_offset"), joint.maximumCenterOffsetPixels}});
+    const auto& baseline = config.baselineEnhancement;
+    QJsonArray baselineOrder;
+    for (auto stage : baseline.order) baselineOrder.append(static_cast<int>(stage));
+    QJsonArray baselineWeights;
+    for (int j = 0; j < baseline.swtLevels; ++j) baselineWeights.append(baseline.swtLayerWeights[j]);
+    context.insert(QStringLiteral("baseline_enhancement"), QJsonObject{
+        {QStringLiteral("stage_order"), baselineOrder},
+        {QStringLiteral("bm3d_enabled"), baseline.enableBm3d},
+        {QStringLiteral("wff_enabled"), baseline.enableWff},
+        {QStringLiteral("swt_enabled"), baseline.enableSwt},
+        {QStringLiteral("swt_joint_frequencies"), baseline.swtJointFrequencies},
+        {QStringLiteral("swt_source"), int(baseline.swtInputSource)},
+        {QStringLiteral("wavelet"), QString::fromLatin1(swtWaveletName(baseline.swtWavelet))},
+        {QStringLiteral("swt_strength"), baseline.swtStrength},
+        {QStringLiteral("levels"), baseline.swtLevels},
+        {QStringLiteral("noise_estimation"), int(baseline.swtNoiseEstimation)},
+        {QStringLiteral("tv_enabled"), baseline.enableTv},
+        {QStringLiteral("tv_source"), int(baseline.tvInputSource)},
+        {QStringLiteral("tv_strength"), baseline.tvStrength},
+        {QStringLiteral("tv_iterations"), baseline.tvIterations},
+        {QStringLiteral("tv_step"), baseline.tvStep},
+        {QStringLiteral("layer_weights"), baselineWeights}});
+    QJsonArray directions, rois;
+    for (int direction = 0; direction < (dual ? 2 : 1); ++direction) {
+        auto& d = options.directions[direction];
+        d.fringePeriods = fringePeriods(direction);
+        d.rejectInconsistentMiddleFrequencyOrder = middleOrderConsistencyCheckBoxes_[direction]->isChecked();
+        d.enableHeterodyneResidualRejection = residualCheckBoxes_[direction]->isChecked();
+        d.maximumHeterodyneResidualRadians = residualSpinBoxes_[direction]->value();
+        d.enableModulationRegionSelection = false; // 手动ROI固定，不受增强参数或自动区域选项影响
+        options.projectorCoordinateSearchRadiusPixels[direction] = matchingRadiusSpinBoxes_[direction]->value();
+        QJsonArray periods; for (int p : d.fringePeriods) periods.append(p);
+        directions.append(QJsonObject{{QStringLiteral("periods"), periods},
+            {QStringLiteral("middle_order_consistency"), d.rejectInconsistentMiddleFrequencyOrder},
+            {QStringLiteral("heterodyne_rejection"), d.enableHeterodyneResidualRejection},
+            {QStringLiteral("heterodyne_limit"), d.maximumHeterodyneResidualRadians},
+            {QStringLiteral("search_radius"), options.projectorCoordinateSearchRadiusPixels[direction]}});
+        const int offset = 12 * threeFrequencyFourStepInputGroup(direction, dual);
+        for (int f = 0; f < 3; ++f) for (int s = 0; s < 4; ++s) {
+            images.left[direction][f][s] = copyToOpenCvGrayscale(leftImages_[offset + f * 4 + s]);
+            images.right[direction][f][s] = copyToOpenCvGrayscale(rightImages_[offset + f * 4 + s]);
+        }
+    }
+    for (const QRect& r : cameraRois_) rois.append(QJsonArray{r.x(), r.y(), r.width(), r.height()});
+    images.leftRoi = cv::Rect(cameraRois_[0].x(), cameraRois_[0].y(), cameraRois_[0].width(), cameraRois_[0].height());
+    images.rightRoi = cv::Rect(cameraRois_[1].x(), cameraRois_[1].y(), cameraRois_[1].width(), cameraRois_[1].height());
+    context.insert(QStringLiteral("directions"), directions); context.insert(QStringLiteral("left_right_rois"), rois);
+    QJsonObject ranges;
+    const auto rangeJson = [](phase_tuning::Range r) { return QJsonArray{r.low, r.high}; };
+    ranges.insert(QStringLiteral("swt_strength"), rangeJson(config.swtStrength));
+    QJsonArray weights; for (auto r : config.layerWeights) weights.append(rangeJson(r));
+    ranges.insert(QStringLiteral("w2_w5"), weights); context.insert(QStringLiteral("search_ranges"), ranges);
+    context.insert(QStringLiteral("reference_strength"), config.referenceStrength);
+    QJsonArray anchorWeights;
+    for (double weight : config.anchorLayerWeights) anchorWeights.append(weight);
+    context.insert(QStringLiteral("anchor_w2_w5"), anchorWeights);
+    context.insert(QStringLiteral("exploration_fraction"), config.explorationFraction);
+    context.insert(QStringLiteral("constraint_switches"), QJsonObject{
+        {QStringLiteral("point_coverage"), config.enablePointCoverageConstraint},
+        {QStringLiteral("block_coverage"), config.enableBlockCoverageConstraint},
+        {QStringLiteral("fit_coverage"), config.enableFitCoverageConstraint},
+        {QStringLiteral("normal_displacement"), config.enableNormalDisplacementConstraint},
+        {QStringLiteral("block_depth_contrast"), config.enableBlockContrastConstraint}});
+    context.insert(QStringLiteral("geometry_grid"), QJsonArray{phase_tuning::kBlockRows, phase_tuning::kBlockColumns});
+    context.insert(QStringLiteral("geometry_reference_window"), config.windows[config.geometryWindowIndex]);
+    context.insert(QStringLiteral("lost_point_penalty_enabled"), config.enableLostPointPenalty);
+    context.insert(QStringLiteral("minimum_baseline_centers"), config.minimumBaselineCenters);
+    context.insert(QStringLiteral("minimum_epsilon"), config.minimumEpsilon);
+    context.insert(QStringLiteral("float_precision_factor"), config.floatPrecisionFactor);
+    context.insert(QStringLiteral("minimum_coverage"), config.minimumCoverage);
+    context.insert(QStringLiteral("minimum_block_coverage"), config.minimumBlockCoverage);
+    context.insert(QStringLiteral("minimum_fit_coverage"), config.minimumFitCoverage);
+    context.insert(QStringLiteral("lost_point_penalty"), config.lostPointPenalty);
+    context.insert(QStringLiteral("normal_displacement_median_factor"), config.displacementMedianFactor);
+    context.insert(QStringLiteral("normal_displacement_p95_factor"), config.displacementP95Factor);
+    context.insert(QStringLiteral("block_contrast_relative_limit"), config.blockContrastRelativeLimit);
+    context.insert(QStringLiteral("block_contrast_noise_factor"), config.blockContrastNoiseFactor);
+    context.insert(QStringLiteral("spatial_sigma_per_window"), config.spatialSigmaPerWindow);
+    context.insert(QStringLiteral("minimum_neighbor_fraction"), config.minimumNeighborFraction);
+    context.insert(QStringLiteral("huber_factor"), config.huberFactor);
+    context.insert(QStringLiteral("robust_fit_enabled"), config.enableRobustFit);
+    context.insert(QStringLiteral("residual_weights"), QJsonArray{config.residualWeights[0], config.residualWeights[1], config.residualWeights[2]});
+    const std::string metadata = QJsonDocument(context).toJson(QJsonDocument::Compact).toStdString();
+    struct Work { phase_tuning::RunResult result; std::string csv; };
+    auto work = std::make_shared<Work>();
+    auto cancellation = std::make_shared<std::atomic_bool>(false);
+    tuningCancellation_ = cancellation;
+    computationRunning_ = true;
+    selectRoiButton_->setChecked(false);
+    setStatus(QStringLiteral("状态：开始自动调参：%1组候选 + 文件头部配置的基线；全局估噪、5层、w1=1；7/11/15窗口等权。可再次点击按钮停止并导出。配置：phaseautotuning.h 文件头部。").arg(config.samples));
+    updateAvailableActions();
+    const cv::Size leftSize(leftImages_[0].width(), leftImages_[0].height());
+    const cv::Size rightSize(rightImages_[0].width(), rightImages_[0].height());
+    auto* worker = QThread::create([this, work, cancellation, images = std::move(images), options, config,
+                                   calibration, leftSize, rightSize, metadata]() {
+        try {
+            ThreeFrequencyFourStepReconstructor solver;
+            if (solver.buildCoordinateLut(leftSize, rightSize, calibration.toStdString(), &work->result.error)) {
+                work->result = phase_tuning::run(solver, images, options, config, *cancellation,
+                    [this](int done, int total, const phase_tuning::Trial& t) {
+                        const QString message = QStringLiteral("状态：调参 %1/%2 · %3 · 分数 %4 · %5 ms%6")
+                            .arg(done).arg(total).arg(t.baseline ? QStringLiteral("配置基线") : t.completed ? t.feasible ? QStringLiteral("约束通过") : QStringLiteral("约束未通过") : QStringLiteral("计算失败"))
+                            .arg(std::isfinite(t.score) ? QString::number(t.score, 'g', 6) : QStringLiteral("—"))
+                            .arg(t.milliseconds, 0, 'f', 0).arg(t.reason.empty() ? QString() : QStringLiteral(" · ") + QString::fromUtf8(t.reason.c_str()));
+                        QMetaObject::invokeMethod(this, [this, message]() { setStatus(message); }, Qt::QueuedConnection);
+                    });
+            }
+        } catch (const std::exception& e) { work->result.error = e.what(); }
+          catch (...) { work->result.error = "Unknown automatic tuning error."; }
+        work->csv = phase_tuning::csv(work->result, config, metadata);
+    });
+    pointWorker_ = worker; worker->setParent(this);
+    connect(worker, &QThread::finished, this, [this, work, path]() {
+        computationRunning_ = false; tuningCancellation_.reset(); updateAvailableActions();
+        if (work->result.trials.empty()) {
+            setStatus(QStringLiteral("状态：调参未能开始：%1").arg(QString::fromUtf8(work->result.error.c_str()))); return;
+        }
+        QSaveFile file(path);
+        const QByteArray bytes = QByteArray::fromHex("efbbbf") + QByteArray::fromStdString(work->csv);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+            setStatus(QStringLiteral("状态：调参结束，但CSV写入失败：%1").arg(file.errorString())); return;
+        }
+        int eligible = 0; for (const auto& t : work->result.trials) if (t.completed && t.feasible) ++eligible;
+        setStatus(QStringLiteral("状态：%1，已按排名导出 %2 行（含基线、未通过约束与失败记录），约束通过 %3 行。CSV：%4%5")
+            .arg(work->result.cancelled ? QStringLiteral("调参已停止") : QStringLiteral("调参结束"))
+            .arg(work->result.trials.size()).arg(eligible).arg(QFileInfo(path).absoluteFilePath())
+            .arg(work->result.error.empty() ? QString() : QStringLiteral(" · ") + QString::fromUtf8(work->result.error.c_str())));
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
+void DeveloperTestPage::computePointResidual()
+{
+    if (computationRunning_ || !imagesLoaded_ || loadedImageCount_ < requiredImageCount()) return;
+    const QString calibrationPath = calibrationEdit_->text().trimmed();
+    if (!QFileInfo(calibrationPath).isFile()) {
+        setStatus(QStringLiteral("状态：请先选择有效的双目标定文件。"));
+        return;
+    }
+    ThreeFrequencyFourStepImages images;
+    ThreeFrequencyFourStepOptions options;
+    const bool dual = dualPhaseMode();
+    options.matchingMode = dual ? ThreeFrequencyFourStepMatchingMode::DualPhase
+                               : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
+    options.phaseEnhancement = phaseEnhancementEditor_->options();
+    options.subpixelMethod = static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt());
+    options.disparityPlane = disparityPlaneEditor_->options();
+    options.epipolarSearchRadiusPixels = epipolarRadiusSpinBox_->value();
+    for (int direction = 0; direction < (dual ? 2 : 1); ++direction) {
+        auto& d = options.directions[direction];
+        d.fringePeriods = fringePeriods(direction);
+        d.rejectInconsistentMiddleFrequencyOrder = middleOrderConsistencyCheckBoxes_[direction]->isChecked();
+        d.enableHeterodyneResidualRejection = residualCheckBoxes_[direction]->isChecked();
+        d.maximumHeterodyneResidualRadians = residualSpinBoxes_[direction]->value();
+        d.enableModulationRegionSelection = modulationRegionCheckBoxes_[direction]->isChecked();
+        d.modulationRegionThreshold = modulationSpinBoxes_[direction]->value();
+        d.minimumComponentRelativeSize = componentRelativeSizeSpinBox_->value() / 100.0;
+        options.projectorCoordinateSearchRadiusPixels[direction] = matchingRadiusSpinBoxes_[direction]->value();
+        const int groupOffset = kImageCountPerDirection * threeFrequencyFourStepInputGroup(direction, dual);
+        if (!phaseInputMode()) for (int frequency = 0; frequency < 3; ++frequency) for (int step = 0; step < 4; ++step) {
+            const int index = groupOffset + frequency * 4 + step;
+            images.left[direction][frequency][step] = copyToOpenCvGrayscale(leftImages_[index]);
+            images.right[direction][frequency][step] = copyToOpenCvGrayscale(rightImages_[index]);
+        }
+    }
+    if (phaseInputMode()) phase_input::fill(images, leftPhases_, rightPhases_, loadedImageCount_, dual);
+    const auto cvRoi = [](const QRect& roi) {
+        return roi.isValid() ? cv::Rect(roi.x(), roi.y(), roi.width(), roi.height()) : cv::Rect();
+    };
+    images.leftRoi = cvRoi(cameraRois_[0]);
+    images.rightRoi = cvRoi(cameraRois_[1]);
+    PointCloudResidualOptions fitOptions;
+    fitOptions.windowSize = pointWindowSpinBox_->value();
+    fitOptions.minimumNeighbors = pointMinimumNeighborsSpinBox_->value();
+    fitOptions.spatialSigmaPixels = pointSpatialSigmaSpinBox_->value();
+    fitOptions.enableRobustFit = pointRobustCheckBox_->isChecked();
+    fitOptions.huberFactor = pointHuberFactorSpinBox_->value();
+    const float colorUpper = static_cast<float>(pointColorUpperSpinBox_->value());
+    const int fullWidth = leftImages_[0].width(), fullHeight = leftImages_[0].height();
+    const cv::Size rightSize(rightImages_[0].width(), rightImages_[0].height());
+    QString parameterSummary = QStringLiteral("%1 · %2 · 评价窗口 %3×%3 / 最少邻点 %4 / 空间σ=%5 px / 评价Huber=%6 · 色标 0～%7（T 的单位）")
+        .arg(dual ? QStringLiteral("双相位") : QStringLiteral("单相位"), subpixelMethodCombo_->currentText())
+        .arg(fitOptions.windowSize).arg(fitOptions.minimumNeighbors).arg(fitOptions.spatialSigmaPixels)
+        .arg(fitOptions.enableRobustFit ? QString::number(fitOptions.huberFactor) : QStringLiteral("关闭"))
+        .arg(colorUpper);
+    if (options.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint)
+        parameterSummary += QStringLiteral(" · 匹配：%1").arg(disparityPlaneEditor_->description());
+    struct WorkResult {
+        PointCloudResidualResult map;
+        std::string error;
+        bool succeeded = false;
+        qint64 elapsed = 0;
+    };
+    auto work = std::make_shared<WorkResult>();
+    computationRunning_ = true;
+    selectRoiButton_->setChecked(false);
+    setStatus(QStringLiteral("状态：正在按当前参数执行完整重建与二次拟合评价……"));
+    updateAvailableActions();
+    auto* worker = QThread::create([images = std::move(images), options, fitOptions,
+                                   calibrationPath, fullWidth, fullHeight, rightSize, work]() {
+        QElapsedTimer timer;
+        timer.start();
+        try {
+            ThreeFrequencyFourStepReconstructor solver;
+            work->succeeded = solver.buildCoordinateLut(cv::Size(fullWidth, fullHeight), rightSize,
+                calibrationPath.toUtf8().toStdString(), &work->error)
+                && solver.computePointCloudResidualMap(images, options, fitOptions, &work->map, &work->error);
+        } catch (const std::exception& exception) {
+            work->error = exception.what();
+        } catch (...) {
+            work->error = "Unknown reconstruction error.";
+        }
+        work->elapsed = timer.elapsed();
+    });
+    pointWorker_ = worker;
+    worker->setParent(this);
+    connect(worker, &QThread::finished, this, [this, work, fullWidth, fullHeight, colorUpper, parameterSummary]() {
+        computationRunning_ = false;
+        if (!work->succeeded) {
+            setStatus(QStringLiteral("状态：点云残差计算失败。%1").arg(QString::fromUtf8(work->error.c_str())));
+            updateAvailableActions();
+            return;
+        }
+        auto& result = work->map;
+        const auto& counts = result.statusCounts;
+        const auto evaluated = counts[static_cast<int>(PointCloudFitStatus::Evaluated)];
+        const double coverage = result.reconstruction.pointCloudCount == 0 ? 0.0
+            : 100.0 * evaluated / result.reconstruction.pointCloudCount;
+        QString statistics = QStringLiteral("三维点 %1 · 已评价 %2（点云覆盖率 %3%）· 无三维点 %4 / 邻点不足 %5 / 退化 %6\n中位数 %7 · P95 %8 · RMS %9 · 最大 %10（T 的单位；仅统计评价成功点）")
+            .arg(qulonglong(result.reconstruction.pointCloudCount)).arg(qulonglong(evaluated)).arg(coverage, 0, 'f', 2)
+            .arg(qulonglong(counts[0])).arg(qulonglong(counts[1])).arg(qulonglong(counts[2]))
+            .arg(result.median, 0, 'g', 6).arg(result.percentile95, 0, 'g', 6)
+            .arg(result.rms, 0, 'g', 6).arg(result.maximum, 0, 'g', 6);
+        const auto& reconstruction = result.reconstruction;
+        if (reconstruction.jointRefinedCount || reconstruction.jointFallbackCount)
+            statistics += QStringLiteral("\n邻域联合成功%1 / 回退%2（支撑不足%3、求解失败%4、验收失败%5）；沿极线回退成功%6")
+                .arg(qulonglong(reconstruction.jointRefinedCount)).arg(qulonglong(reconstruction.jointFallbackCount))
+                .arg(qulonglong(reconstruction.jointSupportFailureCount)).arg(qulonglong(reconstruction.jointSolverFailureCount))
+                .arg(qulonglong(reconstruction.jointAcceptanceFailureCount)).arg(qulonglong(reconstruction.epipolarRefinedCount));
+        std::vector<float> states(result.fitStatus.begin(), result.fitStatus.end());
+        auto statusMap = makeDisplayMap(QStringLiteral("左相机 · 点云二次拟合状态"),
+            QStringLiteral("left_point_cloud_quadratic_status"), DisplayMapKind::PointCloudFitStatus,
+            QStringLiteral("状态码"), 0, fullWidth, fullHeight, result.originX, result.originY,
+            result.width, result.height, std::move(states));
+        statusMap.detail = parameterSummary + QStringLiteral("\n黑=无三维点，黄=邻点不足，紫=退化，绿=评价成功。\n") + statistics;
+        auto residualMap = makeDisplayMap(QStringLiteral("左相机 · 点云二次拟合法向残差"),
+            QStringLiteral("left_point_cloud_quadratic_normal_residual"), DisplayMapKind::PointCloudNormalResidual,
+            QStringLiteral("T 的长度单位"), 0, fullWidth, fullHeight, result.originX, result.originY,
+            result.width, result.height, std::move(result.normalResiduals), colorUpper);
+        residualMap.detail = parameterSummary + QStringLiteral("\n") + statistics;
+        cameraSideCombo_->setCurrentIndex(0);
+        storeDisplayMap(std::move(statusMap));
+        storeDisplayMap(std::move(residualMap));
+        setStatus(QStringLiteral("状态：点云二次拟合评价完成，耗时 %1 ms。%2%3")
+            .arg(work->elapsed).arg(statistics)
+            .arg(evaluated == 0 ? QStringLiteral("\n本次没有可评价点，请检查状态图与匹配参数；零统计值不代表表面平滑。") : QString()));
+        updateAvailableActions();
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
 void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
 {
+    if (phaseInputMode() && diagnosticKind != DiagnosticMapKind::WrappedPhase
+        && diagnosticKind != DiagnosticMapKind::CosineComponent
+        && diagnosticKind != DiagnosticMapKind::SineComponent) return;
     if (!imagesLoaded_ || loadedImageCount_ < requiredImageCount()
         || computationRunning_) {
+        return;
+    }
+    if (diagnosticKind == DiagnosticMapKind::ModulationBands
+        && modulationBandThresholdSpinBoxes_[0]->value() >= modulationBandThresholdSpinBoxes_[1]->value()) {
+        setStatus(QStringLiteral("状态：低档/中档阈值必须小于中档/高档阈值。"));
+        return;
+    }
+
+    if (diagnosticKind == DiagnosticMapKind::WrappedPhase
+        || diagnosticKind == DiagnosticMapKind::CosineComponent
+        || diagnosticKind == DiagnosticMapKind::SineComponent) {
+        ThreeFrequencyFourStepImages input;
+        std::array<QRect, 2> rois;
+        QString regionError;
+        for (int side = 0; side < 2; ++side) {
+            if (!calculationRegion(side, &rois[side], &regionError)) {
+                QMessageBox::warning(this, QStringLiteral("区域选择失败"), regionError);
+                return;
+            }
+            auto& camera = side == 0 ? input.left : input.right;
+            const auto& sources = side == 0 ? leftImages_ : rightImages_;
+            if (!phaseInputMode()) for (int direction = 0; direction < (dualPhaseMode() ? 2 : 1); ++direction)
+                for (int f = 0; f < 3; ++f)
+                    for (int step = 0; step < 4; ++step)
+                        camera[direction][f][step] = copyToOpenCvGrayscale(
+                            sources[threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * 12 + f * 4 + step]);
+        }
+        if (phaseInputMode()) phase_input::fill(input, leftPhases_, rightPhases_, loadedImageCount_, dualPhaseMode());
+        input.leftRoi = cv::Rect(rois[0].x(), rois[0].y(), rois[0].width(), rois[0].height());
+        input.rightRoi = cv::Rect(rois[1].x(), rois[1].y(), rois[1].width(), rois[1].height());
+        ThreeFrequencyFourStepOptions options;
+        options.matchingMode = dualPhaseMode() ? ThreeFrequencyFourStepMatchingMode::DualPhase
+                                             : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
+        for (int direction = 0; direction < (dualPhaseMode() ? 2 : 1); ++direction) {
+            options.directions[direction].fringePeriods = fringePeriods(direction);
+            options.directions[direction].rejectInconsistentMiddleFrequencyOrder = middleOrderConsistencyCheckBoxes_[direction]->isChecked();
+            options.directions[direction].enableHeterodyneResidualRejection = residualCheckBoxes_[direction]->isChecked();
+            options.directions[direction].maximumHeterodyneResidualRadians = residualSpinBoxes_[direction]->value();
+            options.directions[direction].enableModulationRegionSelection = false;
+        }
+        options.phaseEnhancement = phaseEnhancementEditor_->options();
+        ThreeFrequencyFourStepProjectorCoordinateResult result;
+        std::string error;
+        computationRunning_ = true;
+        updateAvailableActions();
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const bool succeeded = reconstructor_->computeProjectorCoordinateMaps(input, options, &result, &error);
+        QApplication::restoreOverrideCursor();
+        computationRunning_ = false;
+        if (!succeeded) {
+            QMessageBox::warning(this, QStringLiteral("相位增强失败"), QString::fromUtf8(error.c_str()));
+            updateAvailableActions();
+            return;
+        }
+        const int side = selectedCameraSide(), direction = selectedDirection();
+        const bool wrapped = diagnosticKind == DiagnosticMapKind::WrappedPhase;
+        const bool cosine = diagnosticKind == DiagnosticMapKind::CosineComponent;
+        const QString name = wrapped ? QStringLiteral("包裹相位") : cosine ? QStringLiteral("增强后 C") : QStringLiteral("增强后 S");
+        const QString fileName = wrapped ? QStringLiteral("wrapped_phase") : cosine ? QStringLiteral("cosine_c") : QStringLiteral("sine_s");
+        for (int f = 0; f < 3; ++f) {
+            auto& map = wrapped ? result.wrappedPhaseMaps[side][direction][f]
+                : cosine ? result.cosineComponentMaps[side][direction][f] : result.sineComponentMaps[side][direction][f];
+            DisplayMap display = makeDisplayMap(
+                QStringLiteral("%1相机 · 投影%2 · T%3 · %4（%5）")
+                    .arg(side == 0 ? QStringLiteral("左") : QStringLiteral("右"))
+                    .arg(direction == 0 ? QStringLiteral("X") : QStringLiteral("Y"))
+                    .arg(f + 1).arg(name).arg(phaseEnhancementEditor_->description()),
+                QStringLiteral("%1_projector_%2_t%3_%4")
+                    .arg(side == 0 ? QStringLiteral("left") : QStringLiteral("right"))
+                    .arg(direction == 0 ? QStringLiteral("x") : QStringLiteral("y")).arg(f + 1).arg(fileName),
+                wrapped ? DisplayMapKind::WrappedPhase : DisplayMapKind::SignedScalar,
+                wrapped ? QStringLiteral("rad") : phaseInputMode() ? QStringLiteral("无量纲") : QStringLiteral("灰度级"), side,
+                (side == 0 ? leftImages_ : rightImages_).front().width(),
+                (side == 0 ? leftImages_ : rightImages_).front().height(),
+                map.originX, map.originY, map.width, map.height, std::move(map.values));
+            display.detail = phaseInputMode()
+                ? QStringLiteral("TIFF相位构造C=cosφ、S=sinφ；按界面顺序增强：%1。C/S为无量纲分量，不含原始条纹幅度；全部滤波旁路时保留输入相位原值。")
+                    .arg(phaseEnhancementEditor_->description())
+                : QStringLiteral("完整增强流程：%1；%2")
+                .arg(phaseEnhancementEditor_->description(), wrapped ? QStringLiteral("由增强后C/S合成相位") : QStringLiteral("输出C/S为灰度幅度单位；每个归一化滤波阶段滤后乘回该阶段输入幅度"));
+            storeDisplayMap(std::move(display));
+        }
+        setStatus(QStringLiteral("状态：已生成三频 %1；增强：%2")
+            .arg(name, phaseEnhancementEditor_->description()));
+        updateAvailableActions();
         return;
     }
 
@@ -1060,12 +1619,18 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
         = cameraSide == 0 ? leftImages_ : rightImages_;
     const int fullWidth = cameraImages.front().width();
     const int fullHeight = cameraImages.front().height();
-    const QRect region = cameraRois_[cameraSide].isValid()
+    QRect region = cameraRois_[cameraSide].isValid()
         ? cameraRois_[cameraSide]
         : QRect(0, 0, fullWidth, fullHeight);
     constexpr float kTwoPi = 6.28318530717958647692F;
-    const float minimumModulation = static_cast<float>(
-        modulationSpinBoxes_[direction]->value());
+    if (diagnosticKind == DiagnosticMapKind::WrappedPhase) {
+        QString regionError;
+        if (!calculationRegion(cameraSide, &region, &regionError)) {
+            setStatus(QStringLiteral("状态：区域选择失败。%1").arg(regionError));
+            QMessageBox::warning(this, QStringLiteral("区域选择失败"), regionError);
+            return;
+        }
+    }
 
     const QString cameraNames[] = {
         QStringLiteral("左相机 L"), QStringLiteral("右相机 R")
@@ -1086,7 +1651,8 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
         QStringLiteral("正交分量 S(x,y)"),
         QStringLiteral("调制度 B(x,y)"),
         QStringLiteral("残差 r(x,y)"),
-        QStringLiteral("归一化残差 r/A")
+        QStringLiteral("归一化残差 r/A"),
+        QStringLiteral("调制度三档分布")
     };
     const QString diagnosticFileNames[] = {
         QStringLiteral("wrapped_phase"),
@@ -1095,7 +1661,8 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
         QStringLiteral("sine_s"),
         QStringLiteral("modulation_b"),
         QStringLiteral("residual_r"),
-        QStringLiteral("normalized_residual_r_over_a")
+        QStringLiteral("normalized_residual_r_over_a"),
+        QStringLiteral("modulation_bands")
     };
     const int diagnosticIndex = static_cast<int>(diagnosticKind);
     DisplayMapKind displayKind = DisplayMapKind::Scalar;
@@ -1103,6 +1670,8 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
     if (diagnosticKind == DiagnosticMapKind::WrappedPhase) {
         displayKind = DisplayMapKind::WrappedPhase;
         unit = QStringLiteral("rad");
+    } else if (diagnosticKind == DiagnosticMapKind::ModulationBands) {
+        displayKind = DisplayMapKind::ModulationBands;
     } else if (diagnosticKind == DiagnosticMapKind::AverageIntensity
                || diagnosticKind == DiagnosticMapKind::Modulation) {
         displayKind = DisplayMapKind::GrayscaleScalar;
@@ -1119,7 +1688,7 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
     selectRoiButton_->setChecked(false);
     computationRunning_ = true;
     updateAvailableActions();
-    summaryLabel_->setText(
+    setStatus(
         QStringLiteral("状态：正在分别计算 T1/T2/T3 的 %1……")
             .arg(diagnosticNames[diagnosticIndex]));
     QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -1127,7 +1696,7 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
     timer.start();
 
     for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-        const int firstImageIndex = direction * kImageCountPerDirection
+        const int firstImageIndex = threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * kImageCountPerDirection
             + frequency * kPhaseStepCount;
         std::array<cv::Mat, kPhaseStepCount> sourceImages;
         for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
@@ -1161,13 +1730,9 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
                 float value = 0.0F;
                 switch (diagnosticKind) {
                 case DiagnosticMapKind::WrappedPhase:
-                    if (modulation < minimumModulation) {
-                        value = std::numeric_limits<float>::quiet_NaN();
-                    } else {
-                        value = std::atan2(sine, cosine);
-                        if (value < 0.0F) {
-                            value += kTwoPi;
-                        }
+                    value = std::atan2(sine, cosine);
+                    if (value < 0.0F) {
+                        value += kTwoPi;
                     }
                     break;
                 case DiagnosticMapKind::AverageIntensity:
@@ -1180,6 +1745,7 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
                     value = sine;
                     break;
                 case DiagnosticMapKind::Modulation:
+                case DiagnosticMapKind::ModulationBands:
                     value = modulation;
                     break;
                 case DiagnosticMapKind::Residual:
@@ -1221,18 +1787,47 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
     QApplication::restoreOverrideCursor();
     computationRunning_ = false;
     updateAvailableActions();
-    summaryLabel_->setText(
+    setStatus(
         QStringLiteral("状态：已分别生成 T1/T2/T3 的 %1，共 3 张，耗时 %2 ms；可在结果下拉框中切换。")
             .arg(diagnosticNames[diagnosticIndex])
             .arg(timer.elapsed()));
 }
 
+void DeveloperTestPage::updateModulationBandControls()
+{
+    const double low = modulationBandThresholdSpinBoxes_[0]->value();
+    const double high = modulationBandThresholdSpinBoxes_[1]->value();
+    const bool ordered = low < high;
+    modulationBandLegendLabel_->setText(ordered
+        ? QStringLiteral("<span style='color:#dc3545'>■</span> 低：B &lt; %1　"
+                         "<span style='color:#ffc107'>■</span> 中：%1 ≤ B &lt; %2　"
+                         "<span style='color:#198754'>■</span> 高：B ≥ %2<br>"
+                         "调整阈值后点击生成按钮重新生成三张图。")
+            .arg(low, 0, 'f', 2).arg(high, 0, 'f', 2)
+        : QStringLiteral("低档/中档阈值必须小于中档/高档阈值。"));
+    modulationBandsButton_->setEnabled(ordered && !computationRunning_
+        && imagesLoaded_ && loadedImageCount_ >= requiredImageCount());
+    for (auto* threshold : modulationBandThresholdSpinBoxes_) threshold->setEnabled(!computationRunning_);
+}
+
 void DeveloperTestPage::updateModeUi()
 {
     const bool dual = dualPhaseMode();
+    parameterModeCombo_->setItemText(0, phaseInputMode()
+        ? QStringLiteral("三频相位解算与匹配参数") : QStringLiteral("三频四步解算与匹配参数"));
     phaseModeButton_->setText(dual
         ? QStringLiteral("输出方式：24 张 / 投影 X + Y 相位")
         : QStringLiteral("输出方式：前 12 张 / 投影 X 相位"));
+    phaseModeButton_->setToolTip(dual
+        ? QStringLiteral("输入顺序：1～12张横条纹 / Y，13～24张竖条纹 / X")
+        : QStringLiteral("输入12张竖条纹 / X"));
+    if (phaseInputMode()) {
+        phaseModeButton_->setText(dual ? QStringLiteral("输出方式：6张TIFF / X + Y相位") : QStringLiteral("输出方式：3张TIFF / X相位"));
+        phaseModeButton_->setToolTip(QStringLiteral("3张为X；6张先Y后X，单方向使用其中X组。"));
+    }
+    phaseStepCombo_->setVisible(!phaseInputMode());
+    showSourceButton_->setText(phaseInputMode() ? QStringLiteral("显示输入相位") : QStringLiteral("显示原图"));
+    wrappedPhaseButton_->setToolTip(phaseInputMode() ? QStringLiteral("显示三频包裹相位（rad）：由TIFF构造单位圆C/S，可选归一化C/S增强后恢复相位；保留NaN标记ROI及手动ROI。") : wrappedPhaseButton_->property("calculationHelp").toString());
     projectorYParameterBox_->setVisible(dual);
     if (!dual && directionCombo_->currentIndex() != 0) {
         directionCombo_->setCurrentIndex(0);
@@ -1240,37 +1835,70 @@ void DeveloperTestPage::updateModeUi()
     directionCombo_->setEnabled(dual && !computationRunning_);
     if (imagesLoaded_) {
         dataStatusLabel_->setText(
-            QStringLiteral("左右共同可用前 %1 张，尺寸 %2 × %3；当前模式需要每侧 %4 张。")
+            QStringLiteral("每侧共同可用 %1 张，L %2×%3；当前模式需要每侧 %4 张，R %5×%6。")
                 .arg(loadedImageCount_)
                 .arg(leftImages_.front().width())
                 .arg(leftImages_.front().height())
-                .arg(requiredImageCount()));
+                .arg(requiredImageCount()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
+    }
+    const QSignalBlocker listBlocker(imageList_);
+    imageList_->clear();
+    for (int i = 0; i < requiredImageCount(); ++i) {
+        const int groupSize = phaseInputMode() ? 3 : 12;
+        const QString d = dual && i < groupSize ? QStringLiteral("Y") : QStringLiteral("X");
+        const int f = (i % groupSize) / (phaseInputMode() ? 1 : 4);
+        imageList_->addItem(phaseInputMode()
+            ? QStringLiteral("%1 · 投影%2 · T%3 · TIFF包裹相位%4").arg(i + 1).arg(d).arg(f + 1)
+                .arg(imagesLoaded_ && i < loadedImageCount_ ? QStringLiteral(" · 已读取") : QStringLiteral(" · 未读取"))
+            : QStringLiteral("%1 · 投影%2 · T%3 · 相移步%4%5").arg(i + 1).arg(d).arg(f + 1).arg(i % 4 + 1)
+                .arg(imagesLoaded_ && i < loadedImageCount_ ? QStringLiteral(" · 已读取") : QStringLiteral(" · 未读取")));
     }
     updateAvailableActions();
 }
 
 void DeveloperTestPage::updateAvailableActions()
 {
+    imageList_->setEnabled(imagesLoaded_ && !computationRunning_);
+    inputModeButton_->setEnabled(!computationRunning_);
+    phaseEnhancementEditor_->setBusy(computationRunning_);
+    disparityPlaneEditor_->setActive(subpixelMethodCombo_->currentData().toInt()
+        == int(SubpixelRefinementMethod::DisparityPlaneJoint));
+    disparityPlaneEditor_->setDual(dualPhaseMode());
+    disparityPlaneEditor_->setBusy(computationRunning_);
+    phaseEnhancementEditor_->setWrappedPhaseInput(phaseInputMode());
+    phaseEnhancementEditor_->setEnabled(!computationRunning_);
+    updateModulationBandControls();
     const bool enoughImages = imagesLoaded_
         && loadedImageCount_ >= requiredImageCount();
+    pointResidualBox_->setEnabled(!computationRunning_);
+    pointResidualButton_->setEnabled(!computationRunning_ && enoughImages
+        && QFileInfo(calibrationEdit_->text().trimmed()).isFile());
+    pointResidualButton_->setToolTip(QStringLiteral("需要左右图像与标定文件；按当前相位增强、ROI、解算与匹配参数完整重建一次。"));
+    const bool tuning = bool(tuningCancellation_);
+    automaticTuningButton_->setEnabled(tuning || (!phaseInputMode() && !computationRunning_ && enoughImages
+        && QFileInfo(calibrationEdit_->text().trimmed()).isFile()
+        && cameraRois_[0].isValid() && cameraRois_[1].isValid()));
+    automaticTuningButton_->setText(tuning ? QStringLiteral("停止调参并导出已完成结果")
+                                         : QStringLiteral("一键调参并导出排名 CSV"));
+    automaticTuningButton_->setToolTip(QStringLiteral("需要标定和左右相机手动ROI。搜索配置位于 phaseautotuning.h 头部；固定全局估噪、5层、首层权重1，7/11/15窗口等权评分。只导出参数、排名与评价统计，不保存点云。"));
+    matchingRadiusSpinBoxes_[1]->setEnabled(!computationRunning_ && dualPhaseMode());
+    epipolarRadiusSpinBox_->setEnabled(!computationRunning_ && !dualPhaseMode());
+    pointHuberFactorSpinBox_->setEnabled(!computationRunning_ && pointRobustCheckBox_->isChecked());
     selectDataDirectoryButton_->setEnabled(!computationRunning_);
-    for (QPushButton* button : selectDifferenceImageButtons_) {
-        button->setEnabled(!computationRunning_);
-    }
-    computeDifferenceButton_->setEnabled(
-        !computationRunning_
-        && !differenceImageEdits_[0]->text().isEmpty()
-        && !differenceImageEdits_[1]->text().isEmpty());
+    calibrationEdit_->setEnabled(!computationRunning_);
+    calibrationBrowseButton_->setEnabled(!computationRunning_);
+    parameterStack_->setEnabled(!computationRunning_);
     phaseModeButton_->setEnabled(!computationRunning_);
     cameraSideCombo_->setEnabled(imagesLoaded_ && !computationRunning_);
     directionCombo_->setEnabled(
         imagesLoaded_ && dualPhaseMode() && !computationRunning_);
     frequencyCombo_->setEnabled(imagesLoaded_ && !computationRunning_);
-    phaseStepCombo_->setEnabled(imagesLoaded_ && !computationRunning_);
+    phaseStepCombo_->setEnabled(imagesLoaded_ && !computationRunning_ && !phaseInputMode());
     showSourceButton_->setEnabled(imagesLoaded_ && !computationRunning_);
     computeButton_->setEnabled(enoughImages && !computationRunning_);
-    const QString calculationHelp
-        = computeButton_->property("calculationHelp").toString();
+    const QString calculationHelp = phaseInputMode()
+        ? QStringLiteral("导入相位经可选单位圆C/S归一化C/S增强后进行三频外差展开；保留NaN标记ROI、手动ROI和外差一致性判定。")
+        : computeButton_->property("calculationHelp").toString();
     const QString availability = computeButton_->isEnabled()
         ? QString()
         : (imagesLoaded_
@@ -1284,8 +1912,14 @@ void DeveloperTestPage::updateAvailableActions()
         normalizedResidualButton_
     }};
     for (QPushButton* button : diagnosticButtons) {
-        button->setEnabled(enoughImages && !computationRunning_);
+        button->setEnabled(enoughImages && !computationRunning_
+            && (!phaseInputMode() || button == wrappedPhaseButton_
+                || button == cosineComponentButton_ || button == sineComponentButton_));
     }
+    for (auto* button : {cosineComponentButton_, sineComponentButton_})
+        button->setToolTip(phaseInputMode()
+            ? QStringLiteral("由TIFF相位构造C=cosφ、S=sinφ，显示可选归一化C/S增强后的分量。无量纲，不含原始条纹幅度。")
+            : button->property("calculationHelp").toString());
     for (int direction = 0; direction < 2; ++direction) {
         const bool enabled = !computationRunning_
             && (direction == 0 || dualPhaseMode());
@@ -1293,20 +1927,27 @@ void DeveloperTestPage::updateAvailableActions()
         residualCheckBoxes_[direction]->setEnabled(enabled);
         residualSpinBoxes_[direction]->setEnabled(
             enabled && residualCheckBoxes_[direction]->isChecked());
-        modulationSpinBoxes_[direction]->setEnabled(enabled);
+        modulationRegionCheckBoxes_[direction]->setEnabled(enabled && !phaseInputMode());
+        modulationSpinBoxes_[direction]->setEnabled(
+            enabled && !phaseInputMode() && modulationRegionCheckBoxes_[direction]->isChecked());
         for (QSpinBox* spinBox : fringePeriodSpinBoxes_[direction]) {
             spinBox->setEnabled(enabled);
         }
     }
+    componentRelativeSizeSpinBox_->setEnabled(!phaseInputMode() && !computationRunning_
+        && (modulationRegionCheckBoxes_[0]->isChecked()
+            || (dualPhaseMode() && modulationRegionCheckBoxes_[1]->isChecked())));
     mapCombo_->setEnabled(phaseMapsAvailable_ && !computationRunning_);
     const DisplayMap* displayedMap = sourcePreviewActive_
         ? nullptr : currentDisplayMap();
-    const bool hasDisplayedImage = (sourcePreviewActive_ && imagesLoaded_)
+    const bool sourceAvailable = imagesLoaded_ && !selectedSourceImage().isNull();
+    const bool hasDisplayedImage = (sourcePreviewActive_ && sourceAvailable)
         || displayedMap != nullptr;
     fitButton_->setEnabled(hasDisplayedImage && !computationRunning_);
+    fftButton_->setEnabled(hasDisplayedImage && !computationRunning_);
     const int cameraSide = selectedCameraSide();
     const bool displaySupportsRoi = sourcePreviewActive_
-        ? imagesLoaded_
+        ? sourceAvailable
         : displayedMap != nullptr && displayedMap->cameraSide >= 0;
     selectRoiButton_->setEnabled(
         displaySupportsRoi && !computationRunning_);
@@ -1320,6 +1961,10 @@ void DeveloperTestPage::updateAvailableActions()
         !computationRunning_
         && hasDisplayedImage);
     saveAllButton_->setEnabled(phaseMapsAvailable_ && !computationRunning_);
+    if (phaseInputMode()) {
+        modulationBandsButton_->setEnabled(false);
+        for (auto* threshold : modulationBandThresholdSpinBoxes_) threshold->setEnabled(false);
+    }
 }
 
 void DeveloperTestPage::updateDisplayedMap()
@@ -1372,6 +2017,100 @@ void DeveloperTestPage::updateDisplayedMap()
             .arg(hasCameraSide
                      ? QStringLiteral("黑色为无效或 ROI 外像素")
                      : QStringLiteral("黑色表示零差异，白色表示当前结果中的最大差异")));
+    if (!map->detail.isEmpty()) mapInfoLabel_->setText(mapInfoLabel_->text() + QStringLiteral("\n") + map->detail);
+    if (map->kind == DisplayMapKind::ModulationBands) {
+        QStringList statistics;
+        const QString bands[] = {QStringLiteral("红/低"), QStringLiteral("黄/中"), QStringLiteral("绿/高")};
+        for (int band = 0; band < 3; ++band)
+            statistics.append(QStringLiteral("%1 %2 点（%3%）").arg(bands[band])
+                .arg(static_cast<qulonglong>(map->modulationBandCounts[band]))
+                .arg(map->evaluatedPixelCount == 0 ? 0.0 : 100.0
+                    * static_cast<double>(map->modulationBandCounts[band]) / map->evaluatedPixelCount, 0, 'f', 2));
+        mapInfoLabel_->setText(mapInfoLabel_->text()
+            + QStringLiteral("\n三档阈值：%1 / %2 灰度级；%3。PNG为三色图，浮点TIFF保存原始调制度B。")
+                .arg(map->modulationBandThresholds[0], 0, 'f', 2)
+                .arg(map->modulationBandThresholds[1], 0, 'f', 2)
+                .arg(statistics.join(QStringLiteral("；"))));
+    }
+}
+
+bool DeveloperTestPage::currentFftInput(cv::Mat* input, QString* source, QRect* region,
+                                      QString* note, QString* error) const
+{
+    cv::Mat values;
+    int side = selectedCameraSide();
+    *note = QStringLiteral("当前显示图的数值快照；X 为图像水平方向，Y 为垂直方向。");
+    if (sourcePreviewActive_) {
+        const QImage& image = selectedSourceImage();
+        if (!imagesLoaded_ || image.isNull()) {
+            *error = QStringLiteral("当前没有可分析的原图。"); return false;
+        }
+        if (phaseInputMode()) {
+            const int index = phase_input::index(selectedDirection(), selectedFrequency(), loadedImageCount_);
+            values = (side == 0 ? leftPhases_ : rightPhases_)[index];
+            *note += QStringLiteral(" TIFF浮点弧度原值；2π跳变本身也会产生谐波。");
+        } else values = copyToOpenCvGrayscale(image);
+        *source = QStringLiteral("原图 · %1 · 投影 %2 · T%3 · I%4")
+            .arg(side == 0 ? QStringLiteral("左相机 L") : QStringLiteral("右相机 R"))
+            .arg(selectedDirection() == 0 ? QStringLiteral("X") : QStringLiteral("Y"))
+            .arg(selectedFrequency() + 1).arg(selectedPhaseStep() + 1);
+        if (phaseInputMode()) *source = QStringLiteral("输入包裹相位 · %1 · 投影%2 · T%3 · rad")
+            .arg(side == 0 ? QStringLiteral("L") : QStringLiteral("R"))
+            .arg(selectedDirection() == 0 ? QStringLiteral("X") : QStringLiteral("Y")).arg(selectedFrequency() + 1);
+    } else {
+        const DisplayMap* map = currentDisplayMap();
+        if (!map || map->width <= 0 || map->height <= 0
+            || map->values.size() != static_cast<std::size_t>(map->width) * map->height) {
+            *error = QStringLiteral("当前计算图没有可分析的数值。"); return false;
+        }
+        cv::Mat view(map->height, map->width, CV_32F, const_cast<float*>(map->values.data()));
+        values = view; side = map->cameraSide; *source = map->name;
+        if (map->kind == DisplayMapKind::WrappedPhase)
+            *note += QStringLiteral(" 当前分析包裹角度原值，2π跳变本身也会产生谐波。");
+    }
+    QRect crop(0, 0, values.cols, values.rows);
+    if (sourcePreviewActive_ && phaseInputMode()) {
+        QRect imported;
+        if (!calculationRegion(side, &imported, error)) return false;
+        crop = crop.intersected(imported);
+    }
+    if (side >= 0 && side < int(cameraRois_.size()) && cameraRois_[side].isValid())
+        crop = crop.intersected(cameraRois_[side]);
+    if (crop.isEmpty()) { *error = QStringLiteral("ROI 与当前图像没有交集。"); return false; }
+    cv::Mat scalar;
+    values(cv::Rect(crop.x(), crop.y(), crop.width(), crop.height())).convertTo(scalar, CV_64F);
+    // Calculated maps live on the full image grid with NaN outside their
+    // calculation rectangle. Crop that empty border without resampling.
+    int x0 = scalar.cols, y0 = scalar.rows, x1 = -1, y1 = -1;
+    for (int y = 0; y < scalar.rows; ++y) {
+        const double* row = scalar.ptr<double>(y);
+        for (int x = 0; x < scalar.cols; ++x) if (std::isfinite(row[x])) {
+            x0 = std::min(x0, x); y0 = std::min(y0, y);
+            x1 = std::max(x1, x); y1 = std::max(y1, y);
+        }
+    }
+    if (x1 < x0 || y1 < y0) { *error = QStringLiteral("当前区域没有有效数值。"); return false; }
+    *region = QRect(crop.x() + x0, crop.y() + y0, x1 - x0 + 1, y1 - y0 + 1);
+    *input = scalar(cv::Rect(x0, y0, region->width(), region->height())).clone();
+    return true;
+}
+
+void DeveloperTestPage::analyzeCurrentImageFft()
+{
+    cv::Mat input;
+    QString source, note, error;
+    QRect region;
+    try {
+        if (!currentFftInput(&input, &source, &region, &note, &error)) {
+            setStatus(error); return;
+        }
+        auto* dialog = new ImageFftDialog(std::move(input), source, region, note, this);
+        dialog->show();
+        setStatus(QStringLiteral("频谱分析：%1，区域 (%2, %3, %4 × %5)，使用当前图的原始数值。")
+            .arg(source).arg(region.x()).arg(region.y()).arg(region.width()).arg(region.height()));
+    } catch (const std::exception& exception) {
+        setStatus(QStringLiteral("无法分析当前图像：%1").arg(QString::fromUtf8(exception.what())));
+    }
 }
 
 void DeveloperTestPage::showSourceImage()
@@ -1385,6 +2124,10 @@ void DeveloperTestPage::showSourceImage()
     const int direction = selectedDirection();
     const int frequency = selectedFrequency();
     const int phaseStep = selectedPhaseStep();
+    const QSignalBlocker listBlocker(imageList_);
+    imageList_->setCurrentRow(phaseInputMode()
+        ? threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * 3 + frequency
+        : threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * kImageCountPerDirection + frequency * kPhaseStepCount + phaseStep);
     const QImage& image = selectedSourceImage();
     imageView_->setImage(image);
     imageView_->setSelectedImageRoi(cameraRois_[cameraSide]);
@@ -1403,6 +2146,19 @@ void DeveloperTestPage::showSourceImage()
                            .arg(roi.x()).arg(roi.y())
                            .arg(roi.width()).arg(roi.height())
                      : QStringLiteral("当前相机使用整图")));
+    if (phaseInputMode()) mapInfoLabel_->setText(QStringLiteral("输入包裹相位 · %1 · 投影%2 · T%3 · [0, 2π] rad · %4×%5 · %6")
+        .arg(cameraSide == 0 ? QStringLiteral("L") : QStringLiteral("R"))
+        .arg(direction == 0 ? QStringLiteral("X") : QStringLiteral("Y")).arg(frequency + 1)
+        .arg(image.width()).arg(image.height()).arg(roi.isValid() ? QStringLiteral("使用手动ROI") : QStringLiteral("整图")));
+    if (phaseInputMode() && !image.isNull()) {
+        QRect actual; QString error;
+        if (calculationRegion(cameraSide, &actual, &error)) {
+            imageView_->setSelectedImageRoi(actual);
+            mapInfoLabel_->setText(mapInfoLabel_->text() + QStringLiteral(" · TIFF有效计算ROI=(%1,%2,%3×%4)，保留原图偏移")
+                .arg(actual.x()).arg(actual.y()).arg(actual.width()).arg(actual.height()));
+        } else mapInfoLabel_->setText(mapInfoLabel_->text() + QStringLiteral(" · ") + error);
+    }
+    if (phaseInputMode() && image.isNull()) mapInfoLabel_->setText(QStringLiteral("当前输入只有X方向三频相位，尚未读取Y方向图像。"));
     updateAvailableActions();
 }
 
@@ -1436,12 +2192,14 @@ int DeveloperTestPage::storeDisplayMap(DisplayMap map)
     return mapIndex;
 }
 
-void DeveloperTestPage::clearPhaseMaps(const QString& reason)
+void DeveloperTestPage::clearPhaseMaps(const QString& reason, bool onlyPointResidual)
 {
     displayMaps_.erase(
         std::remove_if(displayMaps_.begin(), displayMaps_.end(),
-                       [](const DisplayMap& map) {
-                           return map.phaseDependent;
+                       [onlyPointResidual](const DisplayMap& map) {
+                           return onlyPointResidual
+                               ? map.kind == DisplayMapKind::PointCloudNormalResidual || map.kind == DisplayMapKind::PointCloudFitStatus
+                               : map.phaseDependent;
                        }),
         displayMaps_.end());
     phaseMapsAvailable_ = !displayMaps_.empty();
@@ -1464,7 +2222,7 @@ void DeveloperTestPage::clearPhaseMaps(const QString& reason)
         mapInfoLabel_->setText(QStringLiteral("尚未生成相位图。"));
     }
     if (!reason.isEmpty() && summaryLabel_ != nullptr) {
-        summaryLabel_->setText(QStringLiteral("状态：%1").arg(reason));
+        setStatus(QStringLiteral("状态：%1").arg(reason));
     }
     if (imagesLoaded_ && !computationRunning_) {
         showSourceImage();
@@ -1483,7 +2241,7 @@ void DeveloperTestPage::handleRoiSelected(const QRect& roi)
 
     const int side = selectedCameraSide();
     const QRect clipped = roi.normalized().intersected(
-        QRect(QPoint(0, 0), leftImages_.front().size()));
+        QRect(QPoint(0, 0), (side == 0 ? leftImages_ : rightImages_).front().size()));
     if (!clipped.isValid()) {
         return;
     }
@@ -1491,7 +2249,7 @@ void DeveloperTestPage::handleRoiSelected(const QRect& roi)
     selectRoiButton_->setChecked(false);
     clearPhaseMaps();
     showSourceImage();
-    summaryLabel_->setText(
+    setStatus(
         QStringLiteral("状态：已设置%1 ROI=(%2, %3, %4 × %5)，请点击需要的计算按钮。")
             .arg(side == 0 ? QStringLiteral("左相机") : QStringLiteral("右相机"))
             .arg(clipped.x()).arg(clipped.y())
@@ -1510,7 +2268,7 @@ void DeveloperTestPage::clearCurrentRoi()
     selectRoiButton_->setChecked(false);
     clearPhaseMaps();
     showSourceImage();
-    summaryLabel_->setText(
+    setStatus(
         QStringLiteral("状态：已清除%1 ROI，后续计算将使用整图。")
             .arg(cameraSide == 0
                      ? QStringLiteral("左相机") : QStringLiteral("右相机")));
@@ -1551,15 +2309,22 @@ void DeveloperTestPage::saveCurrentDisplayedImage()
                 selectedPath += QStringLiteral(".png");
             }
         }
-        if (!selectedSourceImage().save(selectedPath)) {
+        QString sourceError;
+        const QString extension = QFileInfo(selectedPath).suffix().toLower();
+        bool saved = false;
+        if (phaseInputMode() && (extension == QStringLiteral("tif") || extension == QStringLiteral("tiff"))) {
+            const int index = phase_input::index(selectedDirection(), selectedFrequency(), loadedImageCount_);
+            saved = phase_input::saveTiff((selectedCameraSide() == 0 ? leftPhases_ : rightPhases_)[index], selectedPath, &sourceError);
+        } else saved = selectedSourceImage().save(selectedPath);
+        if (!saved) {
             QMessageBox::warning(
                 this,
                 QStringLiteral("保存失败"),
                 QStringLiteral("无法保存当前显示的原图：%1")
-                    .arg(QDir::toNativeSeparators(selectedPath)));
+                    .arg(QDir::toNativeSeparators(selectedPath)) + (sourceError.isEmpty() ? QString() : QStringLiteral("\n") + sourceError));
             return;
         }
-        summaryLabel_->setText(
+        setStatus(
             QStringLiteral("状态：已保存当前显示的原图至 %1。")
                 .arg(QDir::toNativeSeparators(selectedPath)));
         return;
@@ -1570,11 +2335,6 @@ void DeveloperTestPage::saveCurrentDisplayedImage()
         return;
     }
     QString outputDirectory = dataDirectoryEdit_->text();
-    if (outputDirectory.isEmpty()
-        && !differenceImageEdits_[0]->text().isEmpty()) {
-        outputDirectory = QFileInfo(
-            differenceImageEdits_[0]->text()).absolutePath();
-    }
     if (outputDirectory.isEmpty()) {
         outputDirectory = QDir::homePath();
     }
@@ -1597,8 +2357,8 @@ void DeveloperTestPage::saveCurrentDisplayedImage()
         QMessageBox::warning(this, QStringLiteral("保存失败"), errorMessage);
         return;
     }
-    summaryLabel_->setText(
-        QStringLiteral("状态：已保存 %1 的预览 PNG 与原始浮点 TIFF。")
+    setStatus(
+        QStringLiteral("状态：已保存 %1 的预览 PNG 与 整图尺寸的原始浮点 TIFF。")
             .arg(map->name));
 }
 
@@ -1608,9 +2368,6 @@ void DeveloperTestPage::saveAllMaps()
         return;
     }
     QString startPath = dataDirectoryEdit_->text();
-    if (startPath.isEmpty() && !differenceImageEdits_[0]->text().isEmpty()) {
-        startPath = QFileInfo(differenceImageEdits_[0]->text()).absolutePath();
-    }
     if (startPath.isEmpty()) {
         startPath = QDir::homePath();
     }
@@ -1632,8 +2389,8 @@ void DeveloperTestPage::saveAllMaps()
             return;
         }
     }
-    summaryLabel_->setText(
-        QStringLiteral("状态：已保存全部 %1 张计算结果的预览 PNG 与原始浮点 TIFF。")
+    setStatus(
+        QStringLiteral("状态：已保存全部 %1 张计算结果的预览 PNG 与 整图尺寸的原始浮点 TIFF。")
             .arg(displayMaps_.size()));
 }
 
@@ -1650,8 +2407,16 @@ bool DeveloperTestPage::saveMapFiles(const DisplayMap& map,
     }
 
     try {
+        const QRect fullRegion(0, 0, map.width, map.height);
+        const QRect exportRegion = map.dataRegion.isValid() ? map.dataRegion : fullRegion;
+        if (!fullRegion.isValid() || !fullRegion.contains(exportRegion)
+            || map.values.size() != static_cast<std::size_t>(map.width) * map.height) {
+            *errorMessage = QStringLiteral("计算图的 ROI 或浮点数据尺寸不一致，无法导出 TIFF。");
+            return false;
+        }
         cv::Mat floatingMap(map.height, map.width, CV_32FC1,
                             const_cast<float*>(map.values.data()));
+        // Preserve the original camera grid and its NaN ROI border.
         std::vector<uchar> encoded;
         if (!cv::imencode(".tiff", floatingMap, encoded)) {
             *errorMessage = QStringLiteral("OpenCV 无法编码 32 位浮点 TIFF。") ;
@@ -1680,9 +2445,24 @@ bool DeveloperTestPage::dualPhaseMode() const
     return phaseModeButton_ != nullptr && phaseModeButton_->isChecked();
 }
 
+bool DeveloperTestPage::phaseInputMode() const { return inputModeButton_ && inputModeButton_->isChecked(); }
+
+void DeveloperTestPage::switchInputMode()
+{
+    inputModeButton_->setText(phaseInputMode() ? QStringLiteral("输入：TIFF 包裹相位") : QStringLiteral("输入：BMP 原始条纹"));
+    imagesLoaded_ = false; loadedImageCount_ = 0; sourcePreviewActive_ = true;
+    leftPhaseRegions_ = {}; rightPhaseRegions_ = {};
+    leftPhases_ = {}; rightPhases_ = {}; leftImages_ = {}; rightImages_ = {}; cameraRois_ = {};
+    selectRoiButton_->setChecked(false); imageView_->clearSelectedImageRoi();
+    displayMaps_.clear(); clearPhaseMaps(QStringLiteral("输入格式已切换，请重新选择图像目录。"));
+    dataStatusLabel_->setText(QStringLiteral("未读取图像"));
+    reconstructor_->clearCoordinateLut();
+    updateModeUi();
+}
+
 int DeveloperTestPage::requiredImageCount() const
 {
-    return dualPhaseMode() ? kMaximumImageCount : kImageCountPerDirection;
+    return phaseInputMode() ? (dualPhaseMode() ? 6 : 3) : (dualPhaseMode() ? kMaximumImageCount : kImageCountPerDirection);
 }
 
 int DeveloperTestPage::selectedCameraSide() const
@@ -1711,7 +2491,8 @@ int DeveloperTestPage::selectedPhaseStep() const
 
 const QImage& DeveloperTestPage::selectedSourceImage() const
 {
-    const int imageIndex = selectedDirection() * kImageCountPerDirection
+    const int imageIndex = phaseInputMode() ? phase_input::index(selectedDirection(), selectedFrequency(), loadedImageCount_)
+        : threeFrequencyFourStepInputGroup(selectedDirection(), dualPhaseMode()) * kImageCountPerDirection
         + selectedFrequency() * kPhaseStepCount + selectedPhaseStep();
     return selectedCameraSide() == 0
         ? leftImages_[imageIndex] : rightImages_[imageIndex];
@@ -1751,7 +2532,7 @@ DeveloperTestPage::DisplayMap DeveloperTestPage::makeDisplayMap(
     int originY,
     int regionWidth,
     int regionHeight,
-    std::vector<float> values) const
+    std::vector<float> values, float displayUpperBound) const
 {
     DisplayMap map;
     map.name = name;
@@ -1761,6 +2542,7 @@ DeveloperTestPage::DisplayMap DeveloperTestPage::makeDisplayMap(
     map.cameraSide = cameraSide;
     map.width = fullWidth;
     map.height = fullHeight;
+    map.dataRegion = QRect(originX, originY, regionWidth, regionHeight);
     map.evaluatedPixelCount
         = static_cast<std::size_t>(regionWidth) * regionHeight;
     if (originX == 0 && originY == 0
@@ -1798,6 +2580,39 @@ DeveloperTestPage::DisplayMap DeveloperTestPage::makeDisplayMap(
     map.minimum = minimum;
     map.maximum = maximum;
 
+    if (kind == DisplayMapKind::PointCloudFitStatus) {
+        const QRgb colors[] = {qRgb(0, 0, 0), qRgb(255, 193, 7), qRgb(155, 81, 224), qRgb(25, 135, 84)};
+        map.preview = QImage(fullWidth, fullHeight, QImage::Format_RGB32);
+        map.preview.fill(Qt::black);
+        for (int y = 0; y < fullHeight; ++y) {
+            auto* row = reinterpret_cast<QRgb*>(map.preview.scanLine(y));
+            for (int x = 0; x < fullWidth; ++x) {
+                const float value = map.values[static_cast<std::size_t>(y) * fullWidth + x];
+                if (std::isfinite(value) && value >= 0 && value <= 3) row[x] = colors[int(value)];
+            }
+        }
+        return map;
+    }
+
+    if (kind == DisplayMapKind::ModulationBands) {
+        map.modulationBandThresholds = {{modulationBandThresholdSpinBoxes_[0]->value(),
+                                         modulationBandThresholdSpinBoxes_[1]->value()}};
+        map.preview = QImage(fullWidth, fullHeight, QImage::Format_RGB32);
+        map.preview.fill(Qt::black);
+        for (int y = 0; y < fullHeight; ++y) {
+            QRgb* row = reinterpret_cast<QRgb*>(map.preview.scanLine(y));
+            for (int x = 0; x < fullWidth; ++x) {
+                const float value = map.values[static_cast<std::size_t>(y) * fullWidth + x];
+                if (!std::isfinite(value)) continue;
+                const int band = value < map.modulationBandThresholds[0] ? 0
+                    : value < map.modulationBandThresholds[1] ? 1 : 2;
+                row[x] = kModulationBandColors[band];
+                ++map.modulationBandCounts[band];
+            }
+        }
+        return map;
+    }
+
     std::array<QRgb, 256> colorTable{};
     const bool grayscale
         = kind == DisplayMapKind::GrayscaleScalar
@@ -1821,6 +2636,9 @@ DeveloperTestPage::DisplayMap DeveloperTestPage::makeDisplayMap(
     if (kind == DisplayMapKind::WrappedPhase) {
         displayMinimum = 0.0F;
         displayMaximum = kTwoPi;
+    } else if (kind == DisplayMapKind::PointCloudNormalResidual) {
+        displayMinimum = 0.0F;
+        displayMaximum = displayUpperBound > 0.0F ? displayUpperBound : 1.0F;
     } else if (kind == DisplayMapKind::GrayscaleZeroBased) {
         displayMinimum = 0.0F;
     } else if (signedScale) {
@@ -1840,8 +2658,7 @@ DeveloperTestPage::DisplayMap DeveloperTestPage::makeDisplayMap(
             const float normalized = range > 0.0F
                 ? (value - displayMinimum) / range
                 : (signedScale ? 0.5F : 0.0F);
-            const int colorIndex = std::max(
-                0, std::min(255, static_cast<int>(normalized * 255.0F + 0.5F)));
+            const int colorIndex = static_cast<int>(std::max(0.0F, std::min(1.0F, normalized)) * 255.0F + 0.5F);
             row[x] = colorTable[colorIndex];
         }
     }

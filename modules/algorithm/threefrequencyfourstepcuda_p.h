@@ -1,6 +1,10 @@
 #ifndef THREEFREQUENCYFOURSTEPCUDA_P_H
 #define THREEFREQUENCYFOURSTEPCUDA_P_H
 
+#include "phaseenhancement.h"
+#include "pointcloudresidual.h"
+#include "weightedplanefit.h"
+#include "disparityplanematching.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -30,6 +34,7 @@ struct Calibration
     std::array<CameraIntrinsics, 2> intrinsics{};
     std::array<std::array<double, 5>, 2> distortion{};
     std::array<std::array<double, 9>, 2> rectificationH{};
+    std::array<std::array<double, 9>, 2> inverseRectificationH{};
     std::array<double, 16> reprojectionQ{};
     double rectifiedFocalLengthX = 0.0;
     double rectifiedFocalLengthY = 0.0;
@@ -48,20 +53,23 @@ struct ImageRegion
 struct MatchParameters
 {
     bool useDualPhase = false;
+    bool useWrappedPhases = false;
     std::array<std::array<int, 3>, 2> fringePeriods{{
         {{24, 26, 28}}, {{24, 26, 28}}
     }};
     std::array<double, 2> projectorCoordinateBinSizePixels{{3.5, 3.5}};
     std::array<double, 2> projectorCoordinateSearchRadiusPixels{{3.5, 3.5}};
     std::array<double, 2> maximumHeterodyneResidualRadians{{0.2, 0.2}};
-    std::array<double, 2> minimumModulationBeforeFilter{{10.0, 10.0}};
-    std::array<double, 2> minimumModulationAfterFilter{{10.0, 10.0}};
     std::array<bool, 2> rejectInconsistentMiddleFrequencyOrder{{true, true}};
     std::array<bool, 2> enableHeterodyneResidualRejection{{true, true}};
     double epipolarBinSize = 1.0;
     double epipolarSearchRadiusPixels = 1.0;
-    bool enableWrappedPhaseGaussianFilter = false;
-    double wrappedPhaseGaussianSigma = 1.0;
+    std::array<FringeOrientation, 2> fringeOrientations{{FringeOrientation::Vertical,
+                                                       FringeOrientation::Horizontal}};
+    PhaseEnhancementOptions phaseEnhancement;
+    SubpixelRefinementMethod subpixelMethod = SubpixelRefinementMethod::CentralDifference;
+    DisparityPlaneOptions disparityPlane;
+    bool retainOrganizedPointMap = false;
 };
 
 struct Point3D
@@ -76,6 +84,15 @@ struct Output
     std::vector<std::int32_t> rightIndexForLeft;
     std::vector<float> matchCost;
     std::size_t pointCloudCount = 0;
+    std::size_t subpixelRefinedCount = 0;
+    std::size_t planeRefinedCount = 0;
+    std::size_t quadraticRefinedCount = 0;
+    std::size_t epipolarRefinedCount = 0;
+    std::size_t jointRefinedCount = 0;
+    std::size_t jointFallbackCount = 0;
+    std::size_t jointSupportFailureCount = 0;
+    std::size_t jointSolverFailureCount = 0;
+    std::size_t jointAcceptanceFailureCount = 0;
 };
 
 struct RadiusOutlierParameters
@@ -100,6 +117,9 @@ struct ProjectorCoordinateOutput
     // 在相机和方向之后增加频率维（0=T1，1=T2，2=T3）。
     std::array<std::array<std::array<std::vector<float>, 3>, 2>, 2>
         wrappedPhaseMaps;
+    // C/S after the complete enhancement pipeline, with original amplitude units.
+    std::array<std::array<std::array<std::vector<float>, 3>, 2>, 2>
+        cosineComponentMaps, sineComponentMaps;
 };
 
 // CUDA上下文的定义只存在于.cu文件中，普通C++和Qt代码只持有一个不透明指针。
@@ -123,7 +143,7 @@ void clearCoordinateLut(Context* context);
 /**
  * @brief 执行本次完整GPU流程。
  *
- * 默认不滤波路径在一个kernel中完成相位、调制度判死、三频投影坐标与残差判死，
+ * 默认不滤波路径在一个kernel中完成相位、三频投影坐标与残差判死，
  * 后续直接查预先建立的整图坐标LUT。滤波路径的实现仍保留。run()不会实时计算
  * 去畸变/极线坐标；LUT不存在或尺寸不匹配时直接失败。
  * hostImages按左X、左Y、右X、右Y的顺序保存参与运算的ROI平面；单相位模式不含Y组。
@@ -146,14 +166,21 @@ bool downloadPointCloud(const Context* context,
                         std::vector<Point3D>* points,
                         std::string* errorMessage);
 
+bool computePointCloudResidualMap(Context* context, const PointCloudResidualOptions& options,
+                                 std::vector<float>* residuals, std::vector<std::uint8_t>* statuses,
+                                 std::string* errorMessage, std::vector<Point3D>* normals = nullptr);
+
+bool downloadOrganizedPointMap(const Context* context, std::vector<Point3D>* points,
+                               std::string* errorMessage);
+
 bool hasPointCloud(const Context* context);
 std::size_t pointCloudCount(const Context* context);
 
 /**
  * @brief 只执行三频四步包裹相位与绝对投影坐标解算并下载到主机。
  *
- * 该函数不依赖坐标LUT，也不运行哈希匹配和三角化。当前开发者测试入口使用与
- * 离线页面一致的不滤波快速路径。双相位时仅保留两个方向都有效的像素。
+ * 该函数不依赖坐标LUT，也不运行哈希匹配和三角化。开发者输出与重建调用相同的
+ * 原始C/S→可选SWT→可选TV→恢复相位。双相位仅保留两个方向都有效的坐标像素。
  */
 bool computeProjectorCoordinateMaps(
     Context* context,

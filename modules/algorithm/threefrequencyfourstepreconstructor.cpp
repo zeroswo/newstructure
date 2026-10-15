@@ -1,6 +1,8 @@
 #include "threefrequencyfourstepreconstructor.h"
+#include "wrappedphaseinput.h"
 
 #include "threefrequencyfourstepcuda_p.h"
+#include "modulationregionselector.h"
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
@@ -169,6 +171,15 @@ bool loadCalibration(const std::string& xmlPath,
 
     copyMatrix3x3(H1, &calibration->rectificationH[0]);
     copyMatrix3x3(H2, &calibration->rectificationH[1]);
+    cv::Mat inverseH1, inverseH2;
+    if (cv::invert(H1, inverseH1, cv::DECOMP_LU) == 0.0
+        || cv::invert(H2, inverseH2, cv::DECOMP_LU) == 0.0
+        || !cv::checkRange(inverseH1) || !cv::checkRange(inverseH2)) {
+        setError(errorMessage, "无法建立校正坐标到原图的反向映射。");
+        return false;
+    }
+    copyMatrix3x3(inverseH1, &calibration->inverseRectificationH[0]);
+    copyMatrix3x3(inverseH2, &calibration->inverseRectificationH[1]);
     copyMatrix4x4(Q, &calibration->reprojectionQ);
     for (int index = 0; index < 5; ++index) {
         calibration->distortion[0][index] = D1.at<double>(0, index);
@@ -184,34 +195,45 @@ bool validateImages(const ThreeFrequencyFourStepImages& images,
                     std::array<cv::Rect, kCameraCount>* regions,
                     std::string* errorMessage)
 {
+    const bool wrapped = images.inputKind == ThreeFrequencyInputKind::WrappedPhase;
+    const int stepCount = wrapped ? 1 : kPhaseStepCount;
     const cv::Mat& firstImage = images.left[0][0][0];
     if (firstImage.empty()) {
         setError(errorMessage, "左相机第一张图像为空。");
         return false;
     }
     if (firstImage.channels() != 1
-        || (firstImage.depth() != CV_8U && firstImage.depth() != CV_16U)) {
-        setError(errorMessage, "原始图像必须是单通道CV_8U或CV_16U灰度图。");
+        || (wrapped ? !wrapped_phase_input::floatingImage(firstImage)
+                    : (firstImage.depth() != CV_8U && firstImage.depth() != CV_16U))) {
+        setError(errorMessage, wrapped
+            ? "包裹相位必须为单通道浮点弧度图，NaN可标记矩形ROI外围。"
+            : "原始图像必须是单通道CV_8U或CV_16U灰度图。");
         return false;
     }
 
-    *imageSize = firstImage.size();
+    // The GPU LUT uses a common canvas, while each camera retains its own
+    // image dimensions, ROI, pixel count, and packed plane stride.
+    const std::array<cv::Size, 2> cameraSizes{{firstImage.size(), images.right[0][0][0].size()}};
+    *imageSize = cv::Size(std::max(cameraSizes[0].width, cameraSizes[1].width),
+                         std::max(cameraSizes[0].height, cameraSizes[1].height));
     *imageDepth = firstImage.depth();
     for (int side = 0; side < kCameraCount; ++side) {
         const auto& cameraImages = side == 0 ? images.left : images.right;
         for (int direction = 0; direction < directionCount; ++direction) {
             for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-                for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
+                for (int phaseStep = 0; phaseStep < stepCount; ++phaseStep) {
                     const cv::Mat& image
                         = cameraImages[direction][frequency][phaseStep];
                     if (image.empty()
-                        || image.size() != *imageSize
+                        || image.size() != cameraSizes[side]
                         || image.channels() != 1
-                        || image.depth() != *imageDepth) {
+                        || (wrapped ? !wrapped_phase_input::floatingImage(image)
+                                    : image.depth() != *imageDepth)) {
                         setError(errorMessage,
-                                 directionCount == 1
-                                     ? "左右相机前12张图像必须具有相同尺寸、位深并且都是单通道灰度图。"
-                                     : "左右相机各24张图像必须具有相同尺寸、位深并且都是单通道灰度图。");
+                                 wrapped ? "同侧包裹相位须同尺寸、单通道float32/float64；左右尺寸允许不同。"
+                                     : directionCount == 1
+                                     ? "每个相机的12张图像须同尺寸；所有图像须同位深、单通道，左右尺寸允许不同。"
+                                     : "每个相机的24张图像须同尺寸；所有图像须同位深、单通道，左右尺寸允许不同。");
                         return false;
                     }
                 }
@@ -219,25 +241,46 @@ bool validateImages(const ThreeFrequencyFourStepImages& images,
         }
     }
 
-    const cv::Rect imageBounds(0, 0, imageSize->width, imageSize->height);
     const cv::Rect requestedRegions[] = {images.leftRoi, images.rightRoi};
     for (int side = 0; side < kCameraCount; ++side) {
+        const cv::Rect imageBounds(0, 0, cameraSizes[side].width, cameraSizes[side].height);
         const cv::Rect& requested = requestedRegions[side];
         if (requested.width <= 0 || requested.height <= 0) {
             (*regions)[side] = imageBounds;
-            continue;
+        } else {
+            const cv::Rect clipped = requested & imageBounds;
+            if (clipped != requested) {
+                setError(errorMessage,
+                         side == 0 ? "左相机ROI超出原图范围。" : "右相机ROI超出原图范围。");
+                return false;
+            }
+            (*regions)[side] = requested;
         }
-
-        const cv::Rect clipped = requested & imageBounds;
-        if (clipped.x != requested.x || clipped.y != requested.y
-            || clipped.width != requested.width || clipped.height != requested.height) {
-            setError(errorMessage,
-                     side == 0 ? "左相机ROI超出原图范围。" : "右相机ROI超出原图范围。");
-            return false;
+        if (wrapped) {
+            std::string error;
+            const auto& camera = side == 0 ? images.left : images.right;
+            if (!wrapped_phase_input::commonRegion(camera, directionCount, (*regions)[side],
+                                                   &(*regions)[side], &error)) {
+                setError(errorMessage, std::string(side == 0 ? "左相机：" : "右相机：") + error);
+                return false;
+            }
         }
-        (*regions)[side] = requested;
     }
     return true;
+}
+
+ThreeFrequencyFourStepOptions inputOptions(const ThreeFrequencyFourStepImages& images,
+                                           ThreeFrequencyFourStepOptions options)
+{
+    if (images.inputKind == ThreeFrequencyInputKind::WrappedPhase) {
+        options.phaseEnhancement.swtInputSource = SwtInputSource::NormalizedComponents;
+        for (auto& direction : options.directions) {
+            direction.enableModulationRegionSelection = false;
+            direction.modulationRegionThreshold = 0.0;
+            direction.minimumComponentRelativeSize = 0.0;
+        }
+    }
+    return options;
 }
 
 bool validateOptions(const ThreeFrequencyFourStepOptions& options,
@@ -301,12 +344,12 @@ bool validateOptions(const ThreeFrequencyFourStepOptions& options,
             && (options.directions[1].maximumHeterodyneResidualRadians <= 0.0
                 || options.directions[1].maximumHeterodyneResidualRadians
                     > 3.14159265358979323846))
-        || options.wrappedPhaseGaussianSigma <= 0.0
-        || options.wrappedPhaseGaussianSigma > 10.0
-        || options.directions[0].minimumModulationBeforeFilter < 0.0
-        || options.directions[0].minimumModulationAfterFilter < 0.0
-        || options.directions[1].minimumModulationBeforeFilter < 0.0
-        || options.directions[1].minimumModulationAfterFilter < 0.0
+        || options.directions[0].modulationRegionThreshold < 0.0
+        || options.directions[1].modulationRegionThreshold < 0.0
+        || options.directions[0].minimumComponentRelativeSize < 0.0
+        || options.directions[0].minimumComponentRelativeSize > 1.0
+        || options.directions[1].minimumComponentRelativeSize < 0.0
+        || options.directions[1].minimumComponentRelativeSize > 1.0
         || !std::isfinite(options.projectorCoordinateBinSizePixels[0])
         || !std::isfinite(options.projectorCoordinateBinSizePixels[1])
         || !std::isfinite(options.epipolarBinSize)
@@ -319,22 +362,31 @@ bool validateOptions(const ThreeFrequencyFourStepOptions& options,
         || (options.directions[1].enableHeterodyneResidualRejection
             && !std::isfinite(
                 options.directions[1].maximumHeterodyneResidualRadians))
-        || !std::isfinite(options.wrappedPhaseGaussianSigma)
-        || !std::isfinite(options.directions[0].minimumModulationBeforeFilter)
-        || !std::isfinite(options.directions[0].minimumModulationAfterFilter)
-        || !std::isfinite(options.directions[1].minimumModulationBeforeFilter)
-        || !std::isfinite(options.directions[1].minimumModulationAfterFilter)) {
+        || !std::isfinite(options.directions[0].modulationRegionThreshold)
+        || !std::isfinite(options.directions[1].modulationRegionThreshold)
+        || !std::isfinite(options.directions[0].minimumComponentRelativeSize)
+        || !std::isfinite(options.directions[1].minimumComponentRelativeSize)) {
         setError(errorMessage,
                  "网格宽度和搜索半径必须大于0，开启判死时外差残差必须在(0, pi]内，"
-                 "高斯sigma必须在(0, 10]内，滤波前后调制度阈值必须是大于等于0的有限值。");
+                 "调制度阈值必须是大于等于0的有限值，连通域比例必须在[0,1]内。");
         return false;
     }
-    return true;
+    if (options.subpixelMethod != SubpixelRefinementMethod::CentralDifference
+        && options.subpixelMethod != SubpixelRefinementMethod::WeightedPlane5x5
+        && options.subpixelMethod != SubpixelRefinementMethod::Quadratic5x5
+        && options.subpixelMethod != SubpixelRefinementMethod::EpipolarPlane1D
+        && options.subpixelMethod != SubpixelRefinementMethod::DisparityPlaneJoint) {
+        setError(errorMessage, "未知的亚像素细化方法。");
+        return false;
+    }
+    if (options.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint
+        && !validateDisparityPlaneOptions(options.disparityPlane, errorMessage)) return false;
+    return validatePhaseEnhancement(options.phaseEnhancement, errorMessage);
 }
 
 /**
- * 将可能带有行对齐填充的cv::Mat整理成单模式24个、双相位模式48个紧密图像平面。
- * CUDA内核由此可以通过planeOffset + pixelIndex直接访问任意相移图。
+ * 将ROI整理成连续平面；原始强度每方向12平面，导入包裹相位每方向3平面。
+ * CUDA内核由此可以通过planeOffset + pixelIndex直接访问任意输入图。
  */
 bool packImages(const ThreeFrequencyFourStepImages& images,
                 const std::array<cv::Rect, kCameraCount>& regions,
@@ -343,21 +395,24 @@ bool packImages(const ThreeFrequencyFourStepImages& images,
                 std::vector<std::uint8_t>* packed,
                 std::string* errorMessage)
 {
+    const bool wrapped = images.inputKind == ThreeFrequencyInputKind::WrappedPhase;
+    const int stepCount = wrapped ? 1 : kPhaseStepCount;
+    const int planeCount = kFrequencyCount * stepCount;
     std::array<std::size_t, kCameraCount> pixelCounts{};
     std::size_t totalBytes = 0;
     for (int side = 0; side < kCameraCount; ++side) {
         const cv::Rect& region = regions[side];
         pixelCounts[side] = static_cast<std::size_t>(region.width) * region.height;
         if (pixelCounts[side] > std::numeric_limits<std::size_t>::max()
-                                    / (directionCount * kImageCountPerDirection * bytesPerPixel)
+                                    / (directionCount * planeCount * bytesPerPixel)
             || totalBytes > std::numeric_limits<std::size_t>::max()
                                 - pixelCounts[side] * directionCount
-                                    * kImageCountPerDirection * bytesPerPixel) {
+                                    * planeCount * bytesPerPixel) {
             setError(errorMessage, "ROI尺寸过大，无法分配连续输入缓冲区。");
             return false;
         }
         totalBytes += pixelCounts[side] * directionCount
-            * kImageCountPerDirection * bytesPerPixel;
+            * planeCount * bytesPerPixel;
     }
 
     if (totalBytes == 0) {
@@ -373,24 +428,30 @@ bool packImages(const ThreeFrequencyFourStepImages& images,
         const std::size_t planeBytes = pixelCounts[side] * bytesPerPixel;
         for (int direction = 0; direction < directionCount; ++direction) {
             for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-                for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
-                    const cv::Mat& image
-                        = cameraImages[direction][frequency][phaseStep];
-                    const int plane = direction * kImageCountPerDirection
-                        + frequency * kPhaseStepCount + phaseStep;
+                for (int phaseStep = 0; phaseStep < stepCount; ++phaseStep) {
+                    const cv::Mat& original = cameraImages[direction][frequency][phaseStep];
+                    cv::Mat converted;
+                    if (wrapped) {
+                        original(region).convertTo(converted, CV_32F);
+                        // Normalize the representable endpoint, not arbitrary out-of-range input.
+                        converted.setTo(0.0F, converted >= static_cast<float>(wrapped_phase_input::twoPi));
+                    }
+                    const cv::Mat& image = wrapped ? converted : original;
+                    const int plane = direction * planeCount
+                        + frequency * stepCount + phaseStep;
                     std::uint8_t* destination = packed->data()
                         + sideOffset + static_cast<std::size_t>(plane) * planeBytes;
                     for (int row = 0; row < region.height; ++row) {
                         std::memcpy(destination + static_cast<std::size_t>(row)
                                         * region.width * bytesPerPixel,
-                                    image.ptr(region.y + row)
-                                        + static_cast<std::size_t>(region.x) * bytesPerPixel,
+                                    image.ptr((wrapped ? 0 : region.y) + row)
+                                        + static_cast<std::size_t>(wrapped ? 0 : region.x) * bytesPerPixel,
                                     static_cast<std::size_t>(region.width) * bytesPerPixel);
                     }
                 }
             }
         }
-        sideOffset += directionCount * kImageCountPerDirection * planeBytes;
+        sideOffset += directionCount * planeCount * planeBytes;
     }
     return true;
 }
@@ -406,10 +467,6 @@ cuda_backend::MatchParameters makeCudaParameters(
             = options.directions[direction].fringePeriods;
         parameters.maximumHeterodyneResidualRadians[direction]
             = options.directions[direction].maximumHeterodyneResidualRadians;
-        parameters.minimumModulationBeforeFilter[direction]
-            = options.directions[direction].minimumModulationBeforeFilter;
-        parameters.minimumModulationAfterFilter[direction]
-            = options.directions[direction].minimumModulationAfterFilter;
         parameters.rejectInconsistentMiddleFrequencyOrder[direction]
             = options.directions[direction].rejectInconsistentMiddleFrequencyOrder;
         parameters.enableHeterodyneResidualRejection[direction]
@@ -421,36 +478,19 @@ cuda_backend::MatchParameters makeCudaParameters(
     parameters.projectorCoordinateSearchRadiusPixels
         = options.projectorCoordinateSearchRadiusPixels;
     parameters.epipolarSearchRadiusPixels = options.epipolarSearchRadiusPixels;
-    parameters.enableWrappedPhaseGaussianFilter
-        = options.enableWrappedPhaseGaussianFilter;
-    parameters.wrappedPhaseGaussianSigma = options.wrappedPhaseGaussianSigma;
+    // Preserve the selected absolute-phase Gaussian/plane/quadratic method.
+    parameters.phaseEnhancement = options.phaseEnhancement;
+    parameters.fringeOrientations = options.fringeOrientations;
+    parameters.subpixelMethod = options.subpixelMethod;
+    parameters.disparityPlane = options.disparityPlane;
+    parameters.retainOrganizedPointMap = options.retainOrganizedPointMap;
     return parameters;
 }
 
 void clearProjectorCoordinateResult(
     ThreeFrequencyFourStepProjectorCoordinateResult* result)
 {
-    result->directionCount = 0;
-    for (auto& cameraMaps : result->maps) {
-        for (auto& map : cameraMaps) {
-            map.width = 0;
-            map.height = 0;
-            map.originX = 0;
-            map.originY = 0;
-            map.values.clear();
-        }
-    }
-    for (auto& cameraMaps : result->wrappedPhaseMaps) {
-        for (auto& directionMaps : cameraMaps) {
-            for (auto& map : directionMaps) {
-                map.width = 0;
-                map.height = 0;
-                map.originX = 0;
-                map.originY = 0;
-                map.values.clear();
-            }
-        }
-    }
+    *result = ThreeFrequencyFourStepProjectorCoordinateResult{};
 }
 
 } // namespace
@@ -521,12 +561,33 @@ bool ThreeFrequencyFourStepReconstructor::buildCoordinateLut(
         errorMessage);
 }
 
+bool ThreeFrequencyFourStepReconstructor::buildCoordinateLut(
+    const cv::Size& leftSize, const cv::Size& rightSize,
+    const std::string& calibrationXml, std::string* errorMessage)
+{
+    if (leftSize.width <= 0 || leftSize.height <= 0 || rightSize.width <= 0 || rightSize.height <= 0) {
+        setError(errorMessage, "左右图像尺寸必须有效，才能建立坐标LUT。");
+        return false;
+    }
+    return buildCoordinateLut(cv::Size(std::max(leftSize.width, rightSize.width),
+                                      std::max(leftSize.height, rightSize.height)),
+                              calibrationXml, errorMessage);
+}
+
 bool ThreeFrequencyFourStepReconstructor::hasCoordinateLut(
     const cv::Size& imageSize) const
 {
     return impl_ != nullptr && impl_->cudaContext != nullptr
         && cuda_backend::isCoordinateLutReady(
             impl_->cudaContext, imageSize.width, imageSize.height);
+}
+
+bool ThreeFrequencyFourStepReconstructor::hasCoordinateLut(
+    const cv::Size& leftSize, const cv::Size& rightSize) const
+{
+    return leftSize.width > 0 && leftSize.height > 0 && rightSize.width > 0 && rightSize.height > 0
+        && hasCoordinateLut(cv::Size(std::max(leftSize.width, rightSize.width),
+                                    std::max(leftSize.height, rightSize.height)));
 }
 
 void ThreeFrequencyFourStepReconstructor::clearCoordinateLut()
@@ -538,10 +599,11 @@ void ThreeFrequencyFourStepReconstructor::clearCoordinateLut()
 
 bool ThreeFrequencyFourStepReconstructor::reconstruct(
     const ThreeFrequencyFourStepImages& images,
-    const ThreeFrequencyFourStepOptions& options,
+    const ThreeFrequencyFourStepOptions& requestedOptions,
     ThreeFrequencyFourStepResult* result,
     std::string* errorMessage)
 {
+    const auto options = inputOptions(images, requestedOptions);
     if (result == nullptr) {
         setError(errorMessage, "重建结果指针不能为空。");
         return false;
@@ -557,6 +619,15 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     result->rightIndexForLeft.clear();
     result->matchCost.clear();
     result->pointCloudCount = 0;
+    result->subpixelRefinedCount = 0;
+    result->planeRefinedCount = 0;
+    result->quadraticRefinedCount = 0;
+    result->epipolarRefinedCount = 0;
+    result->jointRefinedCount = 0;
+    result->jointFallbackCount = 0;
+    result->jointSupportFailureCount = 0;
+    result->jointSolverFailureCount = 0;
+    result->jointAcceptanceFailureCount = 0;
 
     if (impl_ == nullptr || impl_->cudaContext == nullptr) {
         setError(errorMessage, "无法创建CUDA算法上下文。");
@@ -576,6 +647,15 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
                         &regions, errorMessage)) {
         return false;
     }
+    for (int side = 0; images.inputKind != ThreeFrequencyInputKind::WrappedPhase
+                           && side < kCameraCount; ++side) {
+        const auto& cameraImages = side == 0 ? images.left : images.right;
+        if (!modulation_region::selectCalculationRegion(
+                cameraImages, regions[side], options.directions, directionCount,
+                side == 0 ? "左相机" : "右相机", &regions[side], errorMessage)) {
+            return false;
+        }
+    }
     if (!cuda_backend::isCoordinateLutReady(
             impl_->cudaContext, imageSize.width, imageSize.height)) {
         setError(errorMessage,
@@ -583,15 +663,17 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
         return false;
     }
 
-    const int bytesPerPixel = imageDepth == CV_8U ? 1 : 2;
+    const int bytesPerPixel = images.inputKind == ThreeFrequencyInputKind::WrappedPhase
+        ? sizeof(float) : (imageDepth == CV_8U ? 1 : 2);
     std::vector<std::uint8_t> packedImages;
     if (!packImages(images, regions, directionCount, bytesPerPixel,
                     &packedImages, errorMessage)) {
         return false;
     }
 
-    const cuda_backend::MatchParameters cudaParameters
+    cuda_backend::MatchParameters cudaParameters
         = makeCudaParameters(options);
+    cudaParameters.useWrappedPhases = images.inputKind == ThreeFrequencyInputKind::WrappedPhase;
 
     const std::array<cuda_backend::ImageRegion, kCameraCount> cudaRegions{{
         {regions[0].x, regions[0].y, regions[0].width, regions[0].height},
@@ -620,6 +702,15 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     result->rightIndexForLeft = std::move(cudaOutput.rightIndexForLeft);
     result->matchCost = std::move(cudaOutput.matchCost);
     result->pointCloudCount = cudaOutput.pointCloudCount;
+    result->subpixelRefinedCount = cudaOutput.subpixelRefinedCount;
+    result->planeRefinedCount = cudaOutput.planeRefinedCount;
+    result->quadraticRefinedCount = cudaOutput.quadraticRefinedCount;
+    result->epipolarRefinedCount = cudaOutput.epipolarRefinedCount;
+    result->jointRefinedCount = cudaOutput.jointRefinedCount;
+    result->jointFallbackCount = cudaOutput.jointFallbackCount;
+    result->jointSupportFailureCount = cudaOutput.jointSupportFailureCount;
+    result->jointSolverFailureCount = cudaOutput.jointSolverFailureCount;
+    result->jointAcceptanceFailureCount = cudaOutput.jointAcceptanceFailureCount;
     return true;
 }
 
@@ -678,6 +769,77 @@ bool ThreeFrequencyFourStepReconstructor::downloadPointCloud(
     return true;
 }
 
+bool ThreeFrequencyFourStepReconstructor::computePointCloudResidualMap(
+    const ThreeFrequencyFourStepImages& images, const ThreeFrequencyFourStepOptions& options,
+    const PointCloudResidualOptions& residualOptions, PointCloudResidualResult* result,
+    std::string* errorMessage)
+{
+    if (!result) { setError(errorMessage, "点云残差输出不能为空。"); return false; }
+    *result = {};
+    if (!validatePointCloudResidualOptions(residualOptions, errorMessage)) return false;
+    auto evaluationOptions = options;
+    evaluationOptions.retainOrganizedPointMap = true;
+    ThreeFrequencyFourStepResult reconstruction;
+    if (!reconstruct(images, evaluationOptions, &reconstruction, errorMessage)) return false;
+    return evaluatePointCloudResidualMap(reconstruction, residualOptions, result, errorMessage);
+}
+
+bool ThreeFrequencyFourStepReconstructor::downloadOrganizedPointMap(
+    std::vector<ThreeFrequencyFourStepPoint>* points, std::string* errorMessage) const
+{
+    if (!points) { setError(errorMessage, "Organized point output is null."); return false; }
+    std::vector<cuda_backend::Point3D> data;
+    if (!cuda_backend::downloadOrganizedPointMap(impl_->cudaContext, &data, errorMessage)) return false;
+    points->clear(); points->reserve(data.size());
+    for (const auto& p : data) points->push_back({p.x, p.y, p.z});
+    return true;
+}
+
+bool ThreeFrequencyFourStepReconstructor::evaluatePointCloudResidualMap(
+    const ThreeFrequencyFourStepResult& reconstruction, const PointCloudResidualOptions& residualOptions,
+    PointCloudResidualResult* result, std::string* errorMessage, bool includeNormals)
+{
+    if (!result) { setError(errorMessage, "Point residual output is null."); return false; }
+    const auto snapshot = reconstruction;
+    *result = {};
+    if (!validatePointCloudResidualOptions(residualOptions, errorMessage)) return false;
+    result->reconstruction = snapshot;
+    std::vector<cuda_backend::Point3D> normals;
+    if (!cuda_backend::computePointCloudResidualMap(impl_->cudaContext, residualOptions,
+        &result->normalResiduals, &result->fitStatus, errorMessage, includeNormals ? &normals : nullptr)) return false;
+    if (result->normalResiduals.size() != std::size_t(snapshot.width) * snapshot.height) {
+        setError(errorMessage, "Residual map does not match reconstruction dimensions."); return false;
+    }
+    for (const auto& n : normals) result->normals.push_back({n.x, n.y, n.z});
+    result->width = result->reconstruction.width;
+    result->height = result->reconstruction.height;
+    result->originX = result->reconstruction.leftOriginX;
+    result->originY = result->reconstruction.leftOriginY;
+    std::vector<float> finiteValues;
+    finiteValues.reserve(result->normalResiduals.size());
+    double sumSquares = 0.0;
+    for (std::size_t p = 0; p < result->normalResiduals.size(); ++p) {
+        const auto status = result->fitStatus[p];
+        if (status < result->statusCounts.size()) ++result->statusCounts[status];
+        const float value = result->normalResiduals[p];
+        if (std::isfinite(value)) { finiteValues.push_back(value); sumSquares += double(value) * value; }
+    }
+    if (!finiteValues.empty()) {
+        std::sort(finiteValues.begin(), finiteValues.end());
+        const auto percentile = [&finiteValues](double fraction) {
+            const double position = fraction * (finiteValues.size() - 1);
+            const auto index = static_cast<std::size_t>(position);
+            const auto next = std::min(index + 1, finiteValues.size() - 1);
+            return finiteValues[index] + (finiteValues[next] - double(finiteValues[index])) * (position - index);
+        };
+        result->median = percentile(0.5);
+        result->percentile95 = percentile(0.95);
+        result->maximum = finiteValues.back();
+        result->rms = std::sqrt(sumSquares / finiteValues.size());
+    }
+    return true;
+}
+
 bool ThreeFrequencyFourStepReconstructor::hasPointCloud() const
 {
     return impl_ != nullptr && impl_->cudaContext != nullptr
@@ -692,10 +854,11 @@ std::size_t ThreeFrequencyFourStepReconstructor::pointCloudCount() const
 
 bool ThreeFrequencyFourStepReconstructor::computeProjectorCoordinateMaps(
     const ThreeFrequencyFourStepImages& images,
-    const ThreeFrequencyFourStepOptions& options,
+    const ThreeFrequencyFourStepOptions& requestedOptions,
     ThreeFrequencyFourStepProjectorCoordinateResult* result,
     std::string* errorMessage)
 {
+    const auto options = inputOptions(images, requestedOptions);
     if (result == nullptr) {
         setError(errorMessage, "投影坐标图结果指针不能为空。");
         return false;
@@ -704,10 +867,6 @@ bool ThreeFrequencyFourStepReconstructor::computeProjectorCoordinateMaps(
 
     if (impl_ == nullptr || impl_->cudaContext == nullptr) {
         setError(errorMessage, "无法创建CUDA算法上下文。");
-        return false;
-    }
-    if (options.enableWrappedPhaseGaussianFilter) {
-        setError(errorMessage, "开发者投影坐标图当前只支持与离线页面一致的不滤波快速路径。");
         return false;
     }
     if (!validateOptions(options, errorMessage)) {
@@ -725,7 +884,17 @@ bool ThreeFrequencyFourStepReconstructor::computeProjectorCoordinateMaps(
         return false;
     }
 
-    const int bytesPerPixel = imageDepth == CV_8U ? 1 : 2;
+    for (int side = 0; images.inputKind != ThreeFrequencyInputKind::WrappedPhase
+                           && side < kCameraCount; ++side) {
+        const auto& cameraImages = side == 0 ? images.left : images.right;
+        if (!modulation_region::selectCalculationRegion(
+                cameraImages, regions[side], options.directions, directionCount,
+                side == 0 ? "左相机" : "右相机", &regions[side], errorMessage)) {
+            return false;
+        }
+    }
+    const int bytesPerPixel = images.inputKind == ThreeFrequencyInputKind::WrappedPhase
+        ? sizeof(float) : (imageDepth == CV_8U ? 1 : 2);
     std::vector<std::uint8_t> packedImages;
     if (!packImages(images, regions, directionCount, bytesPerPixel,
                     &packedImages, errorMessage)) {
@@ -737,12 +906,14 @@ bool ThreeFrequencyFourStepReconstructor::computeProjectorCoordinateMaps(
         {regions[1].x, regions[1].y, regions[1].width, regions[1].height}
     }};
     cuda_backend::ProjectorCoordinateOutput cudaOutput;
+    auto cudaParameters = makeCudaParameters(options);
+    cudaParameters.useWrappedPhases = images.inputKind == ThreeFrequencyInputKind::WrappedPhase;
     if (!cuda_backend::computeProjectorCoordinateMaps(
             impl_->cudaContext,
             cudaRegions,
             packedImages.data(),
             bytesPerPixel,
-            makeCudaParameters(options),
+            cudaParameters,
             &cudaOutput,
             errorMessage)) {
         return false;
@@ -766,6 +937,16 @@ bool ThreeFrequencyFourStepReconstructor::computeProjectorCoordinateMaps(
                 phaseDestination.originY = regions[side].y;
                 phaseDestination.values = std::move(
                     cudaOutput.wrappedPhaseMaps[side][direction][frequency]);
+                auto& cosine = result->cosineComponentMaps[side][direction][frequency];
+                auto& sine = result->sineComponentMaps[side][direction][frequency];
+                for (auto* component : {&cosine, &sine}) {
+                    component->width = regions[side].width;
+                    component->height = regions[side].height;
+                    component->originX = regions[side].x;
+                    component->originY = regions[side].y;
+                }
+                cosine.values = std::move(cudaOutput.cosineComponentMaps[side][direction][frequency]);
+                sine.values = std::move(cudaOutput.sineComponentMaps[side][direction][frequency]);
             }
         }
     }

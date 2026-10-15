@@ -1,6 +1,7 @@
 #ifndef OFFLINEPAGE_H
 #define OFFLINEPAGE_H
 
+#include <opencv2/core/mat.hpp>
 #include <QImage>
 #include <QRect>
 #include <QVector3D>
@@ -10,10 +11,13 @@
 #include <memory>
 #include <vector>
 
+class PhaseEnhancementEditor;
+class DisparityPlaneEditor;
 class ImageView;
 class PointCloudViewer;
 class ThreeFrequencyFourStepReconstructor;
 class QCheckBox;
+class QBoxLayout;
 class QComboBox;
 class QDoubleSpinBox;
 class QGroupBox;
@@ -35,9 +39,15 @@ public:
     bool loadDataDirectory(const QString& rootPath);
 
 private:
+    friend struct TiffPhaseUiTest;
+    friend struct DisparityPlaneUiTest;
+    bool phaseInputMode() const;
+    void switchInputMode();
     void buildUi();
     QWidget* createPathPanel(QWidget* parent);
+    QWidget* createParameterPanel(QWidget* parent);
     QWidget* createWorkflowPanel(QWidget* parent);
+    QWidget* createExecutionPanel(QWidget* parent);
     QWidget* createImagePanel(QWidget* parent);
     void connectUi();
 
@@ -49,6 +59,7 @@ private:
     void showPointCloud();
     void exportPointCloud();
     bool ensurePointCloudOnCpu(const QString& operationName);
+    int logicalPreviewIndex() const;
     void populateImageList();
     void setPreviewIndex(int index);
     void changePreviewIndex(int offset);
@@ -67,6 +78,7 @@ private:
 
     QLineEdit* dataDirectoryEdit_ = nullptr;
     QLineEdit* calibrationFileEdit_ = nullptr;
+    QPushButton* inputModeButton_ = nullptr;
     QPushButton* selectDataDirectoryButton_ = nullptr;
     QPushButton* selectCalibrationButton_ = nullptr;
     QPushButton* buildCoordinateLutButton_ = nullptr;
@@ -74,17 +86,26 @@ private:
 
     QListWidget* imageList_ = nullptr;
     QPushButton* matchingModeButton_ = nullptr;
+    QBoxLayout* directionBoxesLayout_ = nullptr;
     std::array<std::array<QSpinBox*, 3>, 2> fringePeriodSpinBoxes_{};
     std::array<QCheckBox*, 2> middleOrderConsistencyCheckBoxes_{{nullptr, nullptr}};
     std::array<QCheckBox*, 2> heterodyneResidualCheckBoxes_{{nullptr, nullptr}};
     std::array<QDoubleSpinBox*, 2> heterodyneResidualThresholdSpinBoxes_{{nullptr, nullptr}};
     std::array<QDoubleSpinBox*, 2> modulationThresholdSpinBoxes_{{nullptr, nullptr}};
+    PhaseEnhancementEditor* phaseEnhancementEditor_ = nullptr;
+    QCheckBox* manualRoiCheckBox_ = nullptr;
+    QCheckBox* modulationRegionCheckBox_ = nullptr;
+    QDoubleSpinBox* componentRelativeSizeSpinBox_ = nullptr;
+    QLabel* manualRoiStatusLabel_ = nullptr;
+    QLabel* projectorYModulationLabel_ = nullptr;
     QGroupBox* projectorYParameterBox_ = nullptr;
     QDoubleSpinBox* epipolarSearchRadiusSpinBox_ = nullptr;
     std::array<QDoubleSpinBox*, 2> projectorCoordinateSearchRadiusSpinBoxes_{{nullptr, nullptr}};
     QLabel* secondCoordinateSearchRadiusLabel_ = nullptr;
     QPushButton* reconstructButton_ = nullptr;
     QComboBox* parameterModeCombo_ = nullptr;
+    QComboBox* subpixelMethodCombo_ = nullptr;
+    DisparityPlaneEditor* disparityPlaneEditor_ = nullptr;
     QStackedWidget* parameterStack_ = nullptr;
     QDoubleSpinBox* rorHorizontalRadiusSpinBox_ = nullptr;
     QDoubleSpinBox* rorVerticalRadiusSpinBox_ = nullptr;
@@ -109,6 +130,8 @@ private:
     QLabel* summaryLabel_ = nullptr;
     QTextEdit* logBox_ = nullptr;
 
+    std::array<cv::Mat, 6> leftPhases_, rightPhases_;
+    std::array<cv::Rect, 6> leftPhaseRegions_, rightPhaseRegions_;
     std::array<QImage, 24> leftImages_;
     std::array<QImage, 24> rightImages_;
     std::array<QString, 24> leftImageFileNames_;

@@ -1,6 +1,10 @@
 #ifndef THREEFREQUENCYFOURSTEPRECONSTRUCTOR_H
 #define THREEFREQUENCYFOURSTEPRECONSTRUCTOR_H
 
+#include "phaseenhancement.h"
+#include "pointcloudresidual.h"
+#include "weightedplanefit.h"
+#include "disparityplanematching.h"
 #include <opencv2/core/mat.hpp>
 
 #include <array>
@@ -15,20 +19,36 @@ enum class ThreeFrequencyFourStepMatchingMode
     DualPhase
 };
 
+// UI/file order: single phase has one vertical group; dual phase has horizontal
+// then vertical. Internal direction indices remain 0=projector X, 1=projector Y.
+inline int threeFrequencyFourStepInputGroup(int projectorDirection, bool dualPhase)
+{
+    return dualPhase ? 1 - projectorDirection : 0;
+}
+
 /**
  * @brief 左右相机的三频四步原始灰度图。
  *
- * ProjectorX对应前12张竖条纹，ProjectorY对应后12张横条纹。每组第一维顺序与
+ * 内部方向索引0=ProjectorX竖条纹，1=ProjectorY横条纹；与文件分组顺序独立。
+ * UI单相位读取12张竖条纹；双相位将前12张横条纹映射到Y、后12张竖条纹映射到X。
+ * 每组第一维顺序与
  * 对应方向的fringePeriods一致，第二维是0、π/2、π、3π/2四个相移步。
  * PhaseAndEpipolar模式只使用ProjectorX；DualPhase模式要求两组都完整。ROI对同侧
  * 所有参与运算的图像统一生效。
  */
+enum class ThreeFrequencyInputKind { IntensityFourStep, WrappedPhase };
+
+// WrappedPhase: each [direction][frequency][0] stores a CV_32F/CV_64F radian
+// full-size image in [0, 2*pi], with NaN outside a solid rectangular ROI;
+// the other three slots are unused. SWT and modulation ROI
+// are bypassed. The legacy struct name is retained for existing callers.
 struct ThreeFrequencyFourStepImages
 {
     using PhaseGroup = std::array<cv::Mat, 4>;
     using DirectionGroup = std::array<PhaseGroup, 3>;
     std::array<DirectionGroup, 2> left;
     std::array<DirectionGroup, 2> right;
+    ThreeFrequencyInputKind inputKind = ThreeFrequencyInputKind::IntensityFourStep;
     cv::Rect leftRoi;
     cv::Rect rightRoi;
 };
@@ -39,8 +59,9 @@ struct ThreeFrequencyFourStepDirectionOptions
     bool rejectInconsistentMiddleFrequencyOrder = true; ///< T2由两组一阶绝对相位解出的级次不同时是否判死。
     bool enableHeterodyneResidualRejection = true; ///< 是否回代三路相位并按最大圆周残差判死。
     double maximumHeterodyneResidualRadians = 0.2;
-    double minimumModulationBeforeFilter = 10.0;
-    double minimumModulationAfterFilter = 10.0;
+    bool enableModulationRegionSelection = true; ///< 三频保留8连通域的共同外接矩形取交集。
+    double modulationRegionThreshold = 10.0; ///< 仅用于区域生成，不逐点筛除矩形内部像素。
+    double minimumComponentRelativeSize = 0.3; ///< 丢弃点数小于最大连通域该比例的域，[0,1]。
 };
 
 /**
@@ -58,8 +79,13 @@ struct ThreeFrequencyFourStepOptions
     std::array<double, 2> projectorCoordinateSearchRadiusPixels{{3.5, 3.5}};
     double epipolarBinSize = 1.0;
     double epipolarSearchRadiusPixels = 1.0;
-    bool enableWrappedPhaseGaussianFilter = false; ///< 是否在外差前对包相位正交分量做高斯滤波。
-    double wrappedPhaseGaussianSigma = 1.0;
+    // Explicit metadata is required when diagnostics put horizontal images in slot 0.
+    std::array<FringeOrientation, 2> fringeOrientations{{FringeOrientation::Vertical,
+                                                       FringeOrientation::Horizontal}};
+    PhaseEnhancementOptions phaseEnhancement; ///< 原始C/S→按选定顺序增强→统一合成包相位，再三频外差。
+    SubpixelRefinementMethod subpixelMethod = SubpixelRefinementMethod::CentralDifference;
+    DisparityPlaneOptions disparityPlane;
+    bool retainOrganizedPointMap = false; ///< Optional diagnostic XYZ indexed by left ROI pixel.
 };
 
 /** @brief 标定坐标系中的一个三维点，长度单位与标定平移向量T一致。 */
@@ -89,13 +115,13 @@ struct ThreeFrequencyFourStepRorStatistics
  * @brief CUDA投影坐标匹配与三维重建结果。
  *
  * rightIndexForLeft[p]保存左侧有效输入区域像素p粗匹配到的右侧有效输入区域线性索引；
- * -1表示该像素被调制度判死，或所选二维特征邻域内没有满足阈值的候选。局部整数坐标
+ * -1表示该像素未通过三频解算检查，或所选二维特征邻域内没有满足阈值的候选。局部整数坐标
  * 可由index%rightWidth和index/rightWidth恢复，再加rightOriginX/rightOriginY得到原图
  * 坐标。极线模式下matchCost保存投影X误差除以投影坐标搜索半径后的值，范围为
  * [0,1]；双相位模式下保存投影X/Y分别按搜索半径归一化后的欧氏距离，范围为
  * [0,sqrt(2)]。细化成功时该值更新为亚像素位置的代价，失败时保留粗匹配代价。
  * 极线模式的极线坐标只参与哈希候选定位和连续硬门限，不参与粗候选排序。
- * 三维点使用局部Jacobian细化后的右图矫正X坐标完成GPU三角化并压紧，只保留
+ * 三维点使用所选方法细化后的右图矫正X坐标完成GPU三角化并压紧，只保留
  * 0 < Z <= 2000且坐标有限的点。点云保留在GPU中，pointCloudCount只报告当前点数；
  * 只有显式调用downloadPointCloud()时才下载XYZ。
  */
@@ -112,6 +138,18 @@ struct ThreeFrequencyFourStepResult
     std::vector<std::int32_t> rightIndexForLeft;
     std::vector<float> matchCost;
     std::size_t pointCloudCount = 0;
+    /** @brief 三角化前通过全部细化检查、采用亚像素解的粗匹配点数。
+     * 成功率为该数/matchedCount()，包含零偏移解；不以最终三维点数为分母。
+     */
+    std::size_t subpixelRefinedCount = 0;
+    std::size_t planeRefinedCount = 0; ///< 一阶加权平面验收成功。
+    std::size_t quadraticRefinedCount = 0; ///< 二阶加权曲面验收成功。
+    std::size_t epipolarRefinedCount = 0; ///< 沿极线一维迭代成功。
+    std::size_t jointRefinedCount = 0; ///< 邻域视差平面联合优化成功（含零偏移解）。
+    std::size_t jointFallbackCount = 0; ///< 联合优化失败，沿用极线细化或整数候选。
+    std::size_t jointSupportFailureCount = 0;
+    std::size_t jointSolverFailureCount = 0;
+    std::size_t jointAcceptanceFailureCount = 0;
 
     /** @return rightIndexForLeft中非负索引的数量。 */
     std::size_t matchedCount() const;
@@ -129,6 +167,17 @@ struct ThreeFrequencyFourStepProjectorCoordinateMap
     std::size_t validCount() const;
 };
 
+struct PointCloudResidualResult
+{
+    int width = 0, height = 0, originX = 0, originY = 0;
+    std::vector<float> normalResiduals; ///< Absolute normal residual, same length unit as calibration T.
+    std::vector<std::uint8_t> fitStatus; ///< PointCloudFitStatus for each left ROI pixel.
+    std::vector<ThreeFrequencyFourStepPoint> normals; ///< Optional fitted unit normals, indexed by left pixel.
+    std::array<std::size_t, 4> statusCounts{};
+    double median = 0.0, percentile95 = 0.0, rms = 0.0, maximum = 0.0;
+    ThreeFrequencyFourStepResult reconstruction;
+};
+
 /**
  * @brief 开发者测试使用的相位与绝对投影坐标输出。
  *
@@ -136,7 +185,7 @@ struct ThreeFrequencyFourStepProjectorCoordinateMap
  * wrappedPhaseMaps在其后增加频率维（0=T1，1=T2，2=T3），值域为[0, 2pi)。
  * 12张模式directionCount为1，24张模式为2。双相位模式中横竖任一方向无效时，
  * 同一相机该像素的两张坐标图都记为NaN，与进入匹配阶段的联合有效条件一致；
- * 包裹相位图只采用各自方向的调制度有效条件，便于独立检查不同频率的原始相位。
+ * 包裹相位图覆盖区域选择后的完整矩形，框内不再逐点按调制度判死。
  */
 struct ThreeFrequencyFourStepProjectorCoordinateResult
 {
@@ -144,17 +193,22 @@ struct ThreeFrequencyFourStepProjectorCoordinateResult
     std::array<std::array<ThreeFrequencyFourStepProjectorCoordinateMap, 2>, 2> maps;
     std::array<std::array<std::array<ThreeFrequencyFourStepProjectorCoordinateMap, 3>, 2>, 2>
         wrappedPhaseMaps;
+    // Enhanced C/S: original intensity units for four-step input; unit-circle
+    // components (dimensionless) constructed from imported wrapped phases.
+    std::array<std::array<std::array<ThreeFrequencyFourStepProjectorCoordinateMap, 3>, 2>, 2>
+        cosineComponentMaps, sineComponentMaps;
 };
 
 /**
  * @brief 基于CUDA的双目三频四步相位计算和匹配器。
  *
  * 坐标LUT必须由buildCoordinateLut()显式建立；reconstruct()不会在重建过程中
- * 退回实时去畸变。默认不滤波路径由一个CUDA kernel一次完成三频四步相位、调制度
- * 判死、投影坐标解算和三周期残差判死，再按所选模式执行相位—极线或相位—相位
- * 网格粗匹配，再以局部2×2 Jacobian显式求逆得到右图亚像素坐标并完成三角化。
- * 包相位高斯
- * 滤波的后端实现仍保留，可通过Options启用，但离线页面不再暴露该开关。
+ * 退回实时去畸变。主机先按可选调制度阈值和连通域比例生成共同矩形交集，再上传该矩形。
+ * 默认不滤波路径由一个CUDA kernel完成三频四步相位、投影坐标解算和残差判死，
+ * 再按所选模式执行相位—极线或相位—相位
+ * 网格粗匹配，再按所选方法执行局部二维细化、沿极线一维迭代或邻域视差平面
+ * 三参数联合优化，完成GPU三角化。联合方法失败沿用极线/整数结果。
+ * 原始C/S按选定的SWT/TV/BM3D/WFF顺序串联，最后统一合成包相位；各环节独立。
  * CUDA实现被PImpl隐藏，界面层不需要包含cuda_runtime.h，也不需要了解显存管理API。
  */
 class ThreeFrequencyFourStepReconstructor
@@ -178,8 +232,14 @@ public:
                             const std::string& calibrationXml,
                             std::string* errorMessage = nullptr);
 
+    /** @brief 支持不同左右尺寸；LUT画布覆盖双方，不缩放或补齐输入图。 */
+    bool buildCoordinateLut(const cv::Size& leftSize, const cv::Size& rightSize,
+                            const std::string& calibrationXml,
+                            std::string* errorMessage = nullptr);
+
     /** @return 当前GPU上下文是否持有指定图像尺寸的完整左右坐标LUT。 */
     bool hasCoordinateLut(const cv::Size& imageSize) const;
+    bool hasCoordinateLut(const cv::Size& leftSize, const cv::Size& rightSize) const;
 
     /** @brief 清除已建立的坐标LUT；下一次重建前必须重新显式建立。 */
     void clearCoordinateLut();
@@ -210,6 +270,22 @@ public:
     /** @brief 按需把当前GPU点云（原始或过滤结果）下载到CPU。 */
     bool downloadPointCloud(std::vector<ThreeFrequencyFourStepPoint>* points,
                             std::string* errorMessage = nullptr) const;
+
+    /** Reconstruct with the selected complete pipeline, then evaluate left-pixel
+     * neighborhoods. Does not filter or replace any reconstructed point. LUT required. */
+    bool computePointCloudResidualMap(const ThreeFrequencyFourStepImages& images,
+                                     const ThreeFrequencyFourStepOptions& options,
+                                     const PointCloudResidualOptions& residualOptions,
+                                     PointCloudResidualResult* result,
+                                     std::string* errorMessage = nullptr);
+
+    // Evaluate the latest retained organized map without reconstructing again.
+    bool evaluatePointCloudResidualMap(const ThreeFrequencyFourStepResult& reconstruction,
+                                      const PointCloudResidualOptions& residualOptions,
+                                      PointCloudResidualResult* result,
+                                      std::string* errorMessage = nullptr, bool includeNormals = false);
+    bool downloadOrganizedPointMap(std::vector<ThreeFrequencyFourStepPoint>* points,
+                                   std::string* errorMessage = nullptr) const;
 
     /** @return GPU中是否保留着一次成功重建产生的原始点云。 */
     bool hasPointCloud() const;

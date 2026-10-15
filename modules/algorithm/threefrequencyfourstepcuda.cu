@@ -2,14 +2,19 @@
 
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
+#include <cufft.h>
+#include "weightedquadraticfit.h"
+#include "rectifiedraymapping.h"
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <new>
 #include <numeric>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,6 +27,9 @@ constexpr int kFrequencyCount = 3;
 constexpr int kPhaseStepCount = 4;
 constexpr int kPlanesPerCamera = kFrequencyCount * kPhaseStepCount;
 constexpr int kThreadCount = 256;
+// Camera/Q constants are shared by CUDA contexts in this process. Serialize
+// full geometry operations and reactivate each context's calibration before run.
+std::mutex geometryExecutionMutex;
 constexpr float kTwoPiFloat = 6.28318530717958647692F;
 // 深度单位与标定平移向量T一致；当前离线重建仅保留两米范围内的点。
 constexpr double kMaximumReconstructionDepth = 2000.0;
@@ -90,6 +98,9 @@ bool buildHeterodyneParameters(const MatchParameters& parameters,
                  "Invalid projector-coordinate, epipolar, or heterodyne residual parameters.");
         return false;
     }
+
+    if (parameters.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint
+        && !validateDisparityPlaneOptions(parameters.disparityPlane, errorMessage)) return false;
 
     for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
         const int period = parameters.fringePeriods[direction][frequency];
@@ -206,14 +217,8 @@ private:
  * 单个相机的GPU常量参数。
  * 这些矩阵在一次标定下不会变化，constant memory适合所有线程广播读取。
  */
-struct DeviceCameraModel
+struct DeviceCameraModel : RectifiedRayMapping
 {
-    double fx;
-    double fy;
-    double cx;
-    double cy;
-    double skew;
-    double distortion[5];
     double rectificationH[9];
 };
 
@@ -321,59 +326,13 @@ __global__ void coordinateLutKernel(int width,
 }
 
 template<typename Pixel>
-__global__ void preFilterModulationKernel(const Pixel* images,
-                                          std::size_t pixelCount,
-                                          float minimumModulation,
-                                          std::uint8_t* validMask)
+__global__ void rawPhaseComponentsKernel(const Pixel* images,
+                                         std::size_t pixelCount,
+                                         float2* components)
 {
     const std::size_t pixel = static_cast<std::size_t>(blockIdx.x)
         * blockDim.x + threadIdx.x;
     if (pixel >= pixelCount) {
-        return;
-    }
-
-    for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-        const std::size_t firstPlane = static_cast<std::size_t>(
-            frequency * kPhaseStepCount);
-        const float intensity0 = static_cast<float>(
-            images[(firstPlane + 0) * pixelCount + pixel]);
-        const float intensity1 = static_cast<float>(
-            images[(firstPlane + 1) * pixelCount + pixel]);
-        const float intensity2 = static_cast<float>(
-            images[(firstPlane + 2) * pixelCount + pixel]);
-        const float intensity3 = static_cast<float>(
-            images[(firstPlane + 3) * pixelCount + pixel]);
-
-        // 先转float再相减，避免uint8/uint16的无符号下溢。
-        const float cosineComponent = intensity0 - intensity2;
-        const float sineComponent = intensity3 - intensity1;
-        const float modulation = 0.5F * hypotf(cosineComponent, sineComponent);
-        // 任一频率未通过前置阈值时立即判死；后续滤波不会读取该像素。
-        if (modulation < minimumModulation) {
-            validMask[pixel] = 0U;
-            return;
-        }
-    }
-    validMask[pixel] = 1U;
-}
-
-template<typename Pixel>
-__global__ void rawWrappedPhaseKernel(const Pixel* images,
-                                      std::size_t pixelCount,
-                                      const std::uint8_t* validMask,
-                                      float* wrappedPhase)
-{
-    const std::size_t pixel = static_cast<std::size_t>(blockIdx.x)
-        * blockDim.x + threadIdx.x;
-    if (pixel >= pixelCount) {
-        return;
-    }
-
-    if (validMask[pixel] == 0U) {
-        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-            wrappedPhase[static_cast<std::size_t>(frequency) * pixelCount + pixel]
-                = nanf("");
-        }
         return;
     }
 
@@ -386,172 +345,71 @@ __global__ void rawWrappedPhaseKernel(const Pixel* images,
         const float sineComponent = static_cast<float>(
             images[(firstPlane + 3) * pixelCount + pixel])
             - static_cast<float>(images[(firstPlane + 1) * pixelCount + pixel]);
-        wrappedPhase[static_cast<std::size_t>(frequency) * pixelCount + pixel]
-            = wrapToTwoPi(atan2f(sineComponent, cosineComponent));
+        // 保留原始差分的符号和幅度，不先求相位或归一化。
+        components[static_cast<std::size_t>(frequency) * pixelCount + pixel]
+            = make_float2(cosineComponent, sineComponent);
     }
 }
 
-/**
- * 可分离高斯的水平阶段。输出未归一化的C/S加权和以及有效权重和，使垂直阶段在
- * ROI边界和前置dead像素附近仍能按实际有效权重归一化。
- */
-template<typename Pixel>
-__global__ void gaussianHorizontalPhaseKernel(const Pixel* images,
-                                              int width,
-                                              int height,
-                                              int radius,
-                                              float inverseTwoSigmaSquared,
-                                              const std::uint8_t* validMask,
-                                              float2* horizontalComponents,
-                                              float* horizontalWeight)
+__global__ void phaseComponentsToWrappedPhaseKernel(const float2* components,
+                                                     std::size_t count,
+                                                     float* phases)
 {
-    const std::size_t pixel = static_cast<std::size_t>(blockIdx.x)
-        * blockDim.x + threadIdx.x;
-    const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
-    if (pixel >= pixelCount) {
-        return;
-    }
-
-    if (validMask[pixel] == 0U) {
-        horizontalWeight[pixel] = 0.0F;
-        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-            horizontalComponents[
-                static_cast<std::size_t>(frequency) * pixelCount + pixel]
-                = make_float2(0.0F, 0.0F);
-        }
-        return;
-    }
-
-    const int x = static_cast<int>(pixel % static_cast<std::size_t>(width));
-    const int rowStart = static_cast<int>(pixel) - x;
-    float cosineSums[kFrequencyCount] = {0.0F, 0.0F, 0.0F};
-    float sineSums[kFrequencyCount] = {0.0F, 0.0F, 0.0F};
-    float weightSum = 0.0F;
-
-    for (int offset = -radius; offset <= radius; ++offset) {
-        const int neighborX = x + offset;
-        if (neighborX < 0 || neighborX >= width) {
-            continue;
-        }
-        const std::size_t neighbor = static_cast<std::size_t>(rowStart + neighborX);
-        if (validMask[neighbor] == 0U) {
-            continue;
-        }
-
-        const float distance = static_cast<float>(offset);
-        const float weight = expf(
-            -(distance * distance) * inverseTwoSigmaSquared);
-        weightSum += weight;
-        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-            const std::size_t firstPlane = static_cast<std::size_t>(
-                frequency * kPhaseStepCount);
-            const float cosineComponent = static_cast<float>(
-                images[(firstPlane + 0) * pixelCount + neighbor])
-                - static_cast<float>(
-                    images[(firstPlane + 2) * pixelCount + neighbor]);
-            const float sineComponent = static_cast<float>(
-                images[(firstPlane + 3) * pixelCount + neighbor])
-                - static_cast<float>(
-                    images[(firstPlane + 1) * pixelCount + neighbor]);
-            cosineSums[frequency] += weight * cosineComponent;
-            sineSums[frequency] += weight * sineComponent;
-        }
-    }
-
-    horizontalWeight[pixel] = weightSum;
-    for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-        horizontalComponents[
-            static_cast<std::size_t>(frequency) * pixelCount + pixel]
-            = make_float2(cosineSums[frequency], sineSums[frequency]);
-    }
+    const std::size_t p = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (p >= count) return;
+    const float2 pair = components[p];
+    phases[p] = wrapToTwoPi(atan2f(pair.y, pair.x));
 }
 
-__global__ void gaussianVerticalWrappedPhaseKernel(
-    const float2* horizontalComponents,
-    const float* horizontalWeight,
-    int width,
-    int height,
-    int radius,
-    float inverseTwoSigmaSquared,
-    float minimumModulationAfterFilter,
-    float* wrappedPhase,
-    std::uint8_t* validMask)
+#include "wrappedphasetv.cuh"
+#include "wrappedphaseswt.cuh"
+#include "complexphasefilter.cuh"
+#include "wrappedphasebm3d.cuh"
+#include "wrappedphasewff.cuh"
+#include "phaseenhancementpipeline.cuh"
+
+// Imported phases carry no fringe amplitude. Work on the unit circle inside
+// the finite rectangular ROI; its original camera offset is kept by the caller.
+__global__ void wrappedPhaseComponentsKernel(const float* phases,
+                                             std::size_t pixelCount,
+                                             float2* components)
 {
-    const std::size_t pixel = static_cast<std::size_t>(blockIdx.x)
-        * blockDim.x + threadIdx.x;
-    const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
-    if (pixel >= pixelCount) {
-        return;
+    const std::size_t p = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (p >= pixelCount) return;
+    for (int f = 0; f < kFrequencyCount; ++f) {
+        const std::size_t i = f * pixelCount + p;
+        float sine, cosine;
+        sincosf(phases[i], &sine, &cosine);
+        components[i] = make_float2(cosine, sine);
     }
-
-    if (validMask[pixel] == 0U) {
-        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-            wrappedPhase[static_cast<std::size_t>(frequency) * pixelCount + pixel]
-                = nanf("");
-        }
-        return;
-    }
-
-    const int y = static_cast<int>(pixel / static_cast<std::size_t>(width));
-    const int x = static_cast<int>(pixel % static_cast<std::size_t>(width));
-    float cosineSums[kFrequencyCount] = {0.0F, 0.0F, 0.0F};
-    float sineSums[kFrequencyCount] = {0.0F, 0.0F, 0.0F};
-    float weightSum = 0.0F;
-
-    for (int offset = -radius; offset <= radius; ++offset) {
-        const int neighborY = y + offset;
-        if (neighborY < 0 || neighborY >= height) {
-            continue;
-        }
-        const std::size_t neighbor = static_cast<std::size_t>(neighborY) * width + x;
-        const float horizontalValidWeight = horizontalWeight[neighbor];
-        if (horizontalValidWeight <= 0.0F) {
-            continue;
-        }
-
-        const float distance = static_cast<float>(offset);
-        const float weight = expf(
-            -(distance * distance) * inverseTwoSigmaSquared);
-        weightSum += weight * horizontalValidWeight;
-        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-            const float2 horizontal = horizontalComponents[
-                static_cast<std::size_t>(frequency) * pixelCount + neighbor];
-            cosineSums[frequency] += weight * horizontal.x;
-            sineSums[frequency] += weight * horizontal.y;
-        }
-    }
-
-    if (weightSum <= 0.0F) {
-        validMask[pixel] = 0U;
-        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-            wrappedPhase[static_cast<std::size_t>(frequency) * pixelCount + pixel]
-                = nanf("");
-        }
-        return;
-    }
-
-    const float inverseWeight = 1.0F / weightSum;
-    for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-        const float cosineComponent = cosineSums[frequency] * inverseWeight;
-        const float sineComponent = sineSums[frequency] * inverseWeight;
-        const float modulation = 0.5F * hypotf(cosineComponent, sineComponent);
-        if (modulation < minimumModulationAfterFilter) {
-            validMask[pixel] = 0U;
-            for (int outputFrequency = 0;
-                 outputFrequency < kFrequencyCount;
-                 ++outputFrequency) {
-                wrappedPhase[
-                    static_cast<std::size_t>(outputFrequency) * pixelCount + pixel]
-                    = nanf("");
-            }
-            return;
-        }
-        wrappedPhase[static_cast<std::size_t>(frequency) * pixelCount + pixel]
-            = wrapToTwoPi(atan2f(sineComponent, cosineComponent));
-    }
-    // 任一频率未通过后置阈值时，外差、坐标和匹配阶段都会跳过该像素。
-    validMask[pixel] = 1U;
 }
+
+bool enhanceImportedPhases(const float* input, float2* components, float* output,
+                          int width, int height, PhaseEnhancementOptions options,
+                          SwtWorkspace& workspace,
+                          TvWorkspace& tvWorkspace,
+                          ComplexBm3dWorkspace& bm3dWorkspace, ComplexWffWorkspace& wffWorkspace,
+                          cudaStream_t stream, std::string* errorMessage)
+{
+    options.swtInputSource = SwtInputSource::NormalizedComponents;
+    options.tvInputSource = TvInputSource::NormalizedComponents;
+    options.bm3d.inputSource = ComplexInputSource::NormalizedComponents;
+    options.wff.inputSource = ComplexInputSource::NormalizedComponents;
+    if (!validatePhaseEnhancement(options, errorMessage)) return false;
+    const std::size_t count = static_cast<std::size_t>(width) * height;
+    wrappedPhaseComponentsKernel<<<(count + kThreadCount - 1) / kThreadCount,
+        kThreadCount, 0, stream>>>(input, count, components);
+    if (!checkCuda(cudaGetLastError(), "construct imported unit C/S", errorMessage)) return false;
+    if (count > 1 && (hasActiveSwt(options) || hasActiveTv(options) || hasActiveWff(options)
+        || (hasActiveBm3d(options) && width >= options.bm3d.blockSize && height >= options.bm3d.blockSize)))
+        return enhancePhaseComponents(components, output, width, height, options,
+                                      workspace, tvWorkspace, bm3dWorkspace, wffWorkspace, stream, errorMessage);
+    // Keep an exact bypass (including zero) instead of an atan2 round trip.
+    return checkCuda(cudaMemcpyAsync(output, input, kFrequencyCount * count * sizeof(float),
+        cudaMemcpyDeviceToDevice, stream), "copy unfiltered imported phases", errorMessage);
+}
+
+#include "pointcloudresidual.cuh"
 
 /**
  * 三个可配置周期的包相位共同确定投影坐标。先计算相邻两组一阶差分，再对
@@ -661,6 +519,7 @@ template<bool RejectByResidual>
 __global__ void solveProjectorCoordinateKernel(
     const float* wrappedPhase,
     std::size_t pixelCount,
+    bool requirePreviouslyValid,
     std::uint8_t* validMask,
     HeterodyneParameters parameters,
     float* projectorCoordinate)
@@ -670,7 +529,7 @@ __global__ void solveProjectorCoordinateKernel(
     if (pixel >= pixelCount) {
         return;
     }
-    if (validMask[pixel] == 0) {
+    if (requirePreviouslyValid && validMask[pixel] == 0) {
         projectorCoordinate[pixel] = nanf("");
         return;
     }
@@ -681,22 +540,19 @@ __global__ void solveProjectorCoordinateKernel(
         phases[frequency]
             = wrappedPhase[static_cast<std::size_t>(frequency) * pixelCount + pixel];
     }
-    if (!solveProjectorCoordinate<RejectByResidual>(
-            phases, parameters, &projectorCoordinate[pixel])) {
-        validMask[pixel] = 0U;
-    }
+    validMask[pixel] = solveProjectorCoordinate<RejectByResidual>(
+        phases, parameters, &projectorCoordinate[pixel]) ? 1U : 0U;
 }
 
 /**
  * 不滤波快速路径：每个线程只读取一次本像素的12幅输入，在寄存器中连续完成
- * 三频C/S、调制度硬判死、包相位和投影坐标；启用相应特化时
+ * 三频C/S、包相位和投影坐标；启用相应特化时
  * 再计算最大残差并硬判死。
  */
 template<typename Pixel, bool RejectByResidual>
 __global__ void unfilteredPhaseAndProjectorCoordinateKernel(
     const Pixel* images,
     std::size_t pixelCount,
-    float minimumModulation,
     HeterodyneParameters parameters,
     bool requirePreviouslyValid,
     std::uint8_t* validMask,
@@ -727,12 +583,6 @@ __global__ void unfilteredPhaseAndProjectorCoordinateKernel(
             images[(firstPlane + 3) * pixelCount + pixel]);
         const float cosineComponent = intensity0 - intensity2;
         const float sineComponent = intensity3 - intensity1;
-        const float modulation = 0.5F * hypotf(cosineComponent, sineComponent);
-        if (modulation < minimumModulation) {
-            validMask[pixel] = 0U;
-            projectorCoordinate[pixel] = nanf("");
-            return;
-        }
         phases[frequency] = wrapToTwoPi(
             atan2f(sineComponent, cosineComponent));
     }
@@ -746,6 +596,7 @@ void launchSolveProjectorCoordinate(
     cudaStream_t stream,
     const float* wrappedPhase,
     std::size_t pixelCount,
+    bool requirePreviouslyValid,
     std::uint8_t* validMask,
     HeterodyneParameters parameters,
     bool rejectByResidual,
@@ -754,12 +605,12 @@ void launchSolveProjectorCoordinate(
     if (rejectByResidual) {
         solveProjectorCoordinateKernel<true><<<
             blockCount, kThreadCount, 0, stream>>>(
-            wrappedPhase, pixelCount, validMask,
+            wrappedPhase, pixelCount, requirePreviouslyValid, validMask,
             parameters, projectorCoordinate);
     } else {
         solveProjectorCoordinateKernel<false><<<
             blockCount, kThreadCount, 0, stream>>>(
-            wrappedPhase, pixelCount, validMask,
+            wrappedPhase, pixelCount, requirePreviouslyValid, validMask,
             parameters, projectorCoordinate);
     }
 }
@@ -770,7 +621,6 @@ void launchUnfilteredPhaseAndProjectorCoordinate(
     cudaStream_t stream,
     const Pixel* images,
     std::size_t pixelCount,
-    float minimumModulation,
     HeterodyneParameters parameters,
     bool requirePreviouslyValid,
     bool rejectByResidual,
@@ -780,12 +630,12 @@ void launchUnfilteredPhaseAndProjectorCoordinate(
     if (rejectByResidual) {
         unfilteredPhaseAndProjectorCoordinateKernel<Pixel, true><<<
             blockCount, kThreadCount, 0, stream>>>(
-            images, pixelCount, minimumModulation, parameters,
+            images, pixelCount, parameters,
             requirePreviouslyValid, validMask, projectorCoordinate);
     } else {
         unfilteredPhaseAndProjectorCoordinateKernel<Pixel, false><<<
             blockCount, kThreadCount, 0, stream>>>(
-            images, pixelCount, minimumModulation, parameters,
+            images, pixelCount, parameters,
             requirePreviouslyValid, validMask, projectorCoordinate);
     }
 }
@@ -1083,6 +933,11 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
         : static_cast<float>(sqrt(bestScoreSquared));
 }
 
+#include "rightplanerefinement.cuh"
+#include "rightquadraticrefinement.cuh"
+#include "epipolarplanerefinement.cuh"
+#include "disparityplanerefinement.cuh"
+
 /**
  * 在整数右图候选附近对两个匹配坐标做一次Newton细化。极线模式使用
  * F=(投影X, 矫正Y)，双相位模式使用F=(投影X, 投影Y)。Jacobian由中心点的
@@ -1107,10 +962,16 @@ __global__ void refineMatchedRightCoordinateKernel(
     int lutWidth,
     int lutHeight,
     bool useDualPhase,
+    SubpixelRefinementMethod subpixelMethod,
     double maximumFirstCoordinateError,
     double maximumSecondCoordinateError,
     float* matchedCost,
-    float* refinedRightRectifiedX)
+    float* refinedRightRectifiedX,
+    std::uint32_t* subpixelRefinedCount,
+    std::uint32_t* planeRefinedCount,
+    std::uint32_t* quadraticRefinedCount,
+    std::uint32_t* epipolarRefinedCount,
+    std::uint8_t* epipolarAccepted)
 {
     const std::size_t leftPixel = static_cast<std::size_t>(blockIdx.x)
         * blockDim.x + threadIdx.x;
@@ -1118,6 +979,7 @@ __global__ void refineMatchedRightCoordinateKernel(
         return;
     }
 
+    if (epipolarAccepted) epipolarAccepted[leftPixel] = 0;
     const std::int32_t rightPixelSigned = matchedRightIndex[leftPixel];
     if (rightPixelSigned < 0) {
         refinedRightRectifiedX[leftPixel] = nanf("");
@@ -1137,6 +999,56 @@ __global__ void refineMatchedRightCoordinateKernel(
     if (centerX <= 0 || centerX >= rightRegion.width - 1
         || centerY <= 0 || centerY >= rightRegion.height - 1) {
         return;
+    }
+
+    if (subpixelMethod == SubpixelRefinementMethod::EpipolarPlane1D) {
+        float refinedX = 0.0F, refinedCost = 0.0F;
+        if (tryEpipolarPlaneRefinement(firstCoordinateRight, secondCoordinateRight,
+                rectifiedXRightLut, rectifiedYRightLut, validMaskRight,
+                rightRegion, lutWidth, lutHeight, centerX, centerY, useDualPhase,
+                firstCoordinateLeft[leftPixel], secondMatchingCoordinate(
+                    leftPixel, secondCoordinateLeft, rectifiedYLeftLut, leftRegion, lutWidth, useDualPhase),
+                rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)],
+                maximumFirstCoordinateError, maximumSecondCoordinateError, &refinedX, &refinedCost)) {
+            refinedRightRectifiedX[leftPixel] = refinedX;
+            matchedCost[leftPixel] = refinedCost;
+            atomicAdd(subpixelRefinedCount, 1U);
+            atomicAdd(epipolarRefinedCount, 1U);
+            if (epipolarAccepted) epipolarAccepted[leftPixel] = 1;
+        }
+        // This method's failures retain the integer candidate directly.
+        return;
+    }
+    if (subpixelMethod == SubpixelRefinementMethod::Quadratic5x5) {
+        float refinedX = 0.0F, refinedCost = 0.0F;
+        if (tryRightQuadraticRefinement(firstCoordinateRight, secondCoordinateRight,
+                rectifiedXRightLut, rectifiedYRightLut, validMaskRight,
+                rightRegion, lutWidth, lutHeight, centerX, centerY, useDualPhase,
+                firstCoordinateLeft[leftPixel], secondMatchingCoordinate(
+                    leftPixel, secondCoordinateLeft, rectifiedYLeftLut, leftRegion, lutWidth, useDualPhase),
+                maximumFirstCoordinateError, maximumSecondCoordinateError, &refinedX, &refinedCost)) {
+            refinedRightRectifiedX[leftPixel] = refinedX;
+            matchedCost[leftPixel] = refinedCost;
+            atomicAdd(subpixelRefinedCount, 1U);
+            atomicAdd(quadraticRefinedCount, 1U);
+            return;
+        }
+    }
+    if (subpixelMethod != SubpixelRefinementMethod::CentralDifference) {
+        float refinedX = 0.0F, refinedCost = 0.0F;
+        if (tryRightPlaneRefinement(firstCoordinateRight, secondCoordinateRight,
+                rectifiedXRightLut, rectifiedYRightLut, validMaskRight,
+                rightRegion, lutWidth, lutHeight, centerX, centerY, useDualPhase,
+                firstCoordinateLeft[leftPixel], secondMatchingCoordinate(
+                    leftPixel, secondCoordinateLeft, rectifiedYLeftLut, leftRegion, lutWidth, useDualPhase),
+                maximumFirstCoordinateError, maximumSecondCoordinateError, &refinedX, &refinedCost)) {
+            refinedRightRectifiedX[leftPixel] = refinedX;
+            matchedCost[leftPixel] = refinedCost;
+            atomicAdd(subpixelRefinedCount, 1U);
+            atomicAdd(planeRefinedCount, 1U);
+            return;
+        }
+        // Failed plane fits use the original central-difference refinement below.
     }
 
     const std::size_t minusX = rightPixel - 1;
@@ -1268,6 +1180,8 @@ __global__ void refineMatchedRightCoordinateKernel(
     matchedCost[leftPixel] = useDualPhase
         ? static_cast<float>(sqrt(refinedResidualSquared))
         : static_cast<float>(refinedFirstNormalized);
+    // Count accepted solutions, including zero offsets, only after every guard passed.
+    atomicAdd(subpixelRefinedCount, 1U);
 }
 
 /**
@@ -1284,13 +1198,16 @@ __global__ void triangulateMatchedPointsKernel(
     ImageRegion leftRegion,
     int lutWidth,
     Point3D* compactPoints,
-    std::uint32_t* compactPointCount)
+    std::uint32_t* compactPointCount,
+    Point3D* organizedPoints)
 {
     const std::size_t leftPixel = static_cast<std::size_t>(blockIdx.x)
         * blockDim.x + threadIdx.x;
     if (leftPixel >= pixelCount) {
         return;
     }
+
+    if (organizedPoints) organizedPoints[leftPixel] = Point3D{nanf(""), nanf(""), nanf("")};
 
     const std::int32_t rightPixel = matchedRightIndex[leftPixel];
     if (rightPixel < 0) {
@@ -1339,6 +1256,7 @@ __global__ void triangulateMatchedPointsKernel(
         static_cast<float>(pointY),
         static_cast<float>(pointZ)
     };
+    if (organizedPoints) organizedPoints[leftPixel] = compactPoints[outputIndex];
 }
 
 struct RadiusOutlierDeviceParameters
@@ -1688,17 +1606,28 @@ struct Context
     // LUT建立和每次重建都使用同一条非阻塞Stream。
     cudaStream_t stream = nullptr;
     bool executionObjectsReady = false;
+    // Reuse each camera's enhancement buffers across frequencies/directions/frames.
+    std::array<SwtWorkspace, kCameraCount> swtWorkspaces;
+    std::array<TvWorkspace, kCameraCount> tvWorkspaces;
+    std::array<ComplexBm3dWorkspace, kCameraCount> bm3dWorkspaces;
+    std::array<ComplexWffWorkspace, kCameraCount> wffWorkspaces;
     DeviceBuffer<float> rectifiedXLut;
     DeviceBuffer<float> rectifiedYLut;
     int coordinateLutWidth = 0;
     int coordinateLutHeight = 0;
     bool coordinateLutReady = false;
+    std::array<DeviceCameraModel, kCameraCount> cameraModels{};
+    std::array<double, 16> reprojectionQ{};
     std::array<float, kCameraCount> rectifiedYMinimum{};
     std::array<float, kCameraCount> rectifiedYMaximum{};
     double rectifiedFocalLengthX = 0.0;
     double rectifiedFocalLengthY = 0.0;
     double focalLengthTimesBaseline = 0.0;
     DeviceBuffer<Point3D> rawPointCloud;
+    DeviceBuffer<Point3D> organizedPointMap;
+    ImageRegion organizedRegion;
+    bool organizedPointsReady = false;
+    PointCloudResidualWorkspace pointResidualWorkspace;
     DeviceBuffer<Point3D> filteredPointCloud;
     std::size_t rawPointCloudCount = 0;
     std::size_t filteredPointCloudCount = 0;
@@ -1716,6 +1645,8 @@ void resetPointCloud(Context* context)
     context->rawPointCloud.reset();
     context->filteredPointCloud.reset();
     context->rawPointCloudCount = 0;
+    context->organizedRegion = {};
+    context->organizedPointsReady = false;
     context->filteredPointCloudCount = 0;
     context->pointCloudReady = false;
     context->filteredPointCloudActive = false;
@@ -1791,6 +1722,7 @@ bool buildCoordinateLut(Context* context,
                         const Calibration& calibration,
                         std::string* errorMessage)
 {
+    const std::lock_guard<std::mutex> geometryLock(geometryExecutionMutex);
     if (context == nullptr || width <= 0 || height <= 0) {
         setError(errorMessage, "Invalid CUDA context or coordinate-LUT image size.");
         return false;
@@ -1857,7 +1789,12 @@ bool buildCoordinateLut(Context* context,
         std::copy(calibration.rectificationH[side].begin(),
                   calibration.rectificationH[side].end(),
                   hostModels[side].rectificationH);
+        std::copy(calibration.inverseRectificationH[side].begin(),
+                  calibration.inverseRectificationH[side].end(),
+                  hostModels[side].inverseRectificationH);
     }
+    std::copy_n(hostModels, kCameraCount, context->cameraModels.begin());
+    context->reprojectionQ = calibration.reprojectionQ;
     if (!checkCuda(cudaMemcpyToSymbolAsync(g_cameraModels,
                                            hostModels,
                                            sizeof(hostModels),
@@ -1961,19 +1898,17 @@ bool run(Context* context,
          Output* output,
          std::string* errorMessage)
 {
+    const std::lock_guard<std::mutex> geometryLock(geometryExecutionMutex);
     if (context == nullptr || hostImages == nullptr || output == nullptr) {
         setError(errorMessage, "Invalid CUDA context, image buffer, or output object.");
         return false;
     }
-    if (bytesPerPixel != 1 && bytesPerPixel != 2) {
+    if (parameters.useWrappedPhases ? bytesPerPixel != sizeof(float)
+                                    : (bytesPerPixel != 1 && bytesPerPixel != 2)) {
         setError(errorMessage, "The phase kernel supports only 8-bit or 16-bit grayscale images.");
         return false;
     }
-    if (parameters.useDualPhase && parameters.enableWrappedPhaseGaussianFilter) {
-        setError(errorMessage,
-                 "Wrapped-phase filtering is not available in dual-phase mode.");
-        return false;
-    }
+    if (!validatePhaseEnhancement(parameters.phaseEnhancement, errorMessage)) return false;
     std::array<HeterodyneParameters, kDirectionCount> heterodyneParameters{};
     if (!buildHeterodyneParameters(parameters, 0, &heterodyneParameters[0],
                                     errorMessage)
@@ -1987,6 +1922,15 @@ bool run(Context* context,
     output->rightIndexForLeft.clear();
     output->matchCost.clear();
     output->pointCloudCount = 0;
+    output->subpixelRefinedCount = 0;
+    output->planeRefinedCount = 0;
+    output->quadraticRefinedCount = 0;
+    output->epipolarRefinedCount = 0;
+    output->jointRefinedCount = 0;
+    output->jointFallbackCount = 0;
+    output->jointSupportFailureCount = 0;
+    output->jointSolverFailureCount = 0;
+    output->jointAcceptanceFailureCount = 0;
     resetPointCloud(context);
 
     std::array<std::size_t, kCameraCount> pixelCounts{};
@@ -2012,7 +1956,8 @@ bool run(Context* context,
     const std::size_t leftPixelCount = pixelCounts[0];
     const std::size_t rightPixelCount = pixelCounts[1];
     const int directionCount = parameters.useDualPhase ? kDirectionCount : 1;
-    const int planesPerCamera = directionCount * kPlanesPerCamera;
+    const int planesPerDirection = parameters.useWrappedPhases ? kFrequencyCount : kPlanesPerCamera;
+    const int planesPerCamera = directionCount * planesPerDirection;
     if (leftPixelCount + rightPixelCount > std::numeric_limits<std::size_t>::max()
                                                / (planesPerCamera * bytesPerPixel)) {
         setError(errorMessage, "The packed ROI input is too large.");
@@ -2023,10 +1968,10 @@ bool run(Context* context,
         * totalPixelCount * bytesPerPixel;
     const std::size_t rightInputOffsetBytes = planesPerCamera
         * leftPixelCount * bytesPerPixel;
-    const std::size_t leftSecondInputOffsetBytes = kPlanesPerCamera
+    const std::size_t leftSecondInputOffsetBytes = planesPerDirection
         * leftPixelCount * bytesPerPixel;
     const std::size_t rightSecondInputOffsetBytes = rightInputOffsetBytes
-        + kPlanesPerCamera * rightPixelCount * bytesPerPixel;
+        + planesPerDirection * rightPixelCount * bytesPerPixel;
 
     int deviceCount = 0;
     if (!checkCuda(cudaGetDeviceCount(&deviceCount), "cudaGetDeviceCount", errorMessage)
@@ -2040,12 +1985,25 @@ bool run(Context* context,
         return false;
     }
 
+    // CUDA geometry constants are shared by contexts. Restore this context's
+    // calibration while holding geometryExecutionMutex through stream completion.
+    if (!context->coordinateLutReady
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_cameraModels, context->cameraModels.data(),
+                         sizeof(DeviceCameraModel) * kCameraCount, 0,
+                         cudaMemcpyHostToDevice, context->stream),
+                      "activate camera calibration", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_reprojectionQ, context->reprojectionQ.data(),
+                         sizeof(double) * 16, 0, cudaMemcpyHostToDevice, context->stream),
+                      "activate reprojection matrix", errorMessage)) {
+        if (!context->coordinateLutReady) setError(errorMessage, "Coordinate LUT is not ready.");
+        return false;
+    }
+
     DeviceBuffer<std::uint8_t> deviceImages;
     DeviceBuffer<float> wrappedPhase;
+    DeviceBuffer<float2> phaseComponents;
     DeviceBuffer<float> projectorCoordinate;
     DeviceBuffer<std::uint8_t> validMask;
-    DeviceBuffer<float2> horizontalPhaseComponents;
-    DeviceBuffer<float> horizontalPhaseWeight;
     if (!deviceImages.allocate(inputBytes, errorMessage)
         || !projectorCoordinate.allocate(
             static_cast<std::size_t>(directionCount) * totalPixelCount,
@@ -2053,11 +2011,9 @@ bool run(Context* context,
         || !validMask.allocate(totalPixelCount, errorMessage)) {
         return false;
     }
-    if (parameters.enableWrappedPhaseGaussianFilter
+    if (hasPhaseEnhancement(parameters.phaseEnhancement)
         && (!wrappedPhase.allocate(kFrequencyCount * totalPixelCount, errorMessage)
-            || !horizontalPhaseComponents.allocate(
-                kFrequencyCount * totalPixelCount, errorMessage)
-            || !horizontalPhaseWeight.allocate(totalPixelCount, errorMessage))) {
+            || !phaseComponents.allocate(kFrequencyCount * totalPixelCount, errorMessage))) {
         return false;
     }
 
@@ -2070,10 +2026,13 @@ bool run(Context* context,
     const float* const rectifiedYLeftLut = context->rectifiedYLut.data();
     const float* const rectifiedYRightLut
         = context->rectifiedYLut.data() + fullPixelCount;
-    float* const wrappedPhaseLeft = parameters.enableWrappedPhaseGaussianFilter
+    float* const wrappedPhaseLeft = hasPhaseEnhancement(parameters.phaseEnhancement)
         ? wrappedPhase.data() : nullptr;
-    float* const wrappedPhaseRight = parameters.enableWrappedPhaseGaussianFilter
+    float* const wrappedPhaseRight = hasPhaseEnhancement(parameters.phaseEnhancement)
         ? wrappedPhase.data() + kFrequencyCount * leftPixelCount : nullptr;
+    float2* const componentsLeft = phaseComponents.data();
+    float2* const componentsRight = hasPhaseEnhancement(parameters.phaseEnhancement)
+        ? phaseComponents.data() + kFrequencyCount * leftPixelCount : nullptr;
     float* const firstCoordinateLeft = projectorCoordinate.data();
     float* const firstCoordinateRight = projectorCoordinate.data()
         + leftPixelCount;
@@ -2084,22 +2043,7 @@ bool run(Context* context,
         : nullptr;
     std::uint8_t* const validMaskLeft = validMask.data();
     std::uint8_t* const validMaskRight = validMask.data() + leftPixelCount;
-    float2* const horizontalPhaseComponentsLeft
-        = parameters.enableWrappedPhaseGaussianFilter
-        ? horizontalPhaseComponents.data() : nullptr;
-    float2* const horizontalPhaseComponentsRight
-        = parameters.enableWrappedPhaseGaussianFilter
-        ? horizontalPhaseComponents.data() + kFrequencyCount * leftPixelCount
-        : nullptr;
-    float* const horizontalPhaseWeightLeft
-        = parameters.enableWrappedPhaseGaussianFilter
-        ? horizontalPhaseWeight.data() : nullptr;
-    float* const horizontalPhaseWeightRight
-        = parameters.enableWrappedPhaseGaussianFilter
-        ? horizontalPhaseWeight.data() + leftPixelCount
-        : nullptr;
-
-    // 单Stream严格顺序：上传ROI；默认由一体化kernel完成相位、调制度、投影坐标
+    // 单Stream严格顺序：上传ROI；默认由一体化kernel完成相位、投影坐标
     // 与残差判死；后续坐标一律查显式建立的整图LUT。
     if (!checkCuda(cudaMemcpyAsync(deviceImages.data(), hostImages, inputBytes,
                                    cudaMemcpyHostToDevice,
@@ -2115,138 +2059,125 @@ bool run(Context* context,
         (leftPixelCount + kThreadCount - 1) / kThreadCount);
     const int rightPhaseBlockCount = static_cast<int>(
         (rightPixelCount + kThreadCount - 1) / kThreadCount);
-    const float minimumModulationBeforeFilter = static_cast<float>(
-        parameters.minimumModulationBeforeFilter[0]);
-    if (parameters.enableWrappedPhaseGaussianFilter) {
-        if (bytesPerPixel == 1) {
-            preFilterModulationKernel<<<
-                leftPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                deviceImages.data(), leftPixelCount,
-                minimumModulationBeforeFilter, validMaskLeft);
-            preFilterModulationKernel<<<
-                rightPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                deviceImages.data() + rightInputOffsetBytes,
-                rightPixelCount, minimumModulationBeforeFilter, validMaskRight);
-        } else {
-            preFilterModulationKernel<<<
-                leftPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                reinterpret_cast<const std::uint16_t*>(deviceImages.data()),
-                leftPixelCount, minimumModulationBeforeFilter, validMaskLeft);
-            preFilterModulationKernel<<<
-                rightPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                reinterpret_cast<const std::uint16_t*>(
-                    deviceImages.data() + rightInputOffsetBytes),
-                rightPixelCount, minimumModulationBeforeFilter, validMaskRight);
+    if (parameters.useWrappedPhases) {
+        for (int direction = 0; direction < directionCount; ++direction) {
+            const auto* left = reinterpret_cast<const float*>(deviceImages.data()
+                + direction * kFrequencyCount * leftPixelCount * sizeof(float));
+            const auto* right = reinterpret_cast<const float*>(deviceImages.data()
+                + rightInputOffsetBytes + direction * kFrequencyCount * rightPixelCount * sizeof(float));
+            if (hasPhaseEnhancement(parameters.phaseEnhancement)) {
+                if (!enhanceImportedPhases(left, componentsLeft, wrappedPhaseLeft,
+                        regions[0].width, regions[0].height, parameters.phaseEnhancement,
+                        context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                    || !enhanceImportedPhases(right, componentsRight, wrappedPhaseRight,
+                        regions[1].width, regions[1].height, parameters.phaseEnhancement,
+                        context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) return false;
+                left = wrappedPhaseLeft;
+                right = wrappedPhaseRight;
+            }
+            launchSolveProjectorCoordinate(leftPhaseBlockCount, context->stream,
+                left, leftPixelCount, direction > 0, validMaskLeft,
+                heterodyneParameters[direction], parameters.enableHeterodyneResidualRejection[direction],
+                direction == 0 ? firstCoordinateLeft : secondCoordinateLeft);
+            launchSolveProjectorCoordinate(rightPhaseBlockCount, context->stream,
+                right, rightPixelCount, direction > 0, validMaskRight,
+                heterodyneParameters[direction], parameters.enableHeterodyneResidualRejection[direction],
+                direction == 0 ? firstCoordinateRight : secondCoordinateRight);
+            if (!checkCuda(cudaGetLastError(), "solve imported wrapped phases", errorMessage)) return false;
         }
-        if (!checkCuda(cudaGetLastError(),
-                       "launch pre-filter modulation kernels", errorMessage)) {
-            return false;
-        }
+    } else if (hasPhaseEnhancement(parameters.phaseEnhancement)) {
+        // 滤波输入为主机已选出的完整矩形。先完整计算每个方向的原始C/S，
+        // 不让X方向外差判死的像素影响Y方向的完整SWT计算矩形。
+        for (int direction = 0; direction < directionCount; ++direction) {
+            const bool requirePreviouslyValid = direction > 0;
+            const std::size_t leftInputOffsetBytes = direction == 0
+                ? 0 : leftSecondInputOffsetBytes;
+            const std::size_t rightDirectionInputOffsetBytes = direction == 0
+                ? rightInputOffsetBytes : rightSecondInputOffsetBytes;
+            float* const coordinateLeft = direction == 0
+                ? firstCoordinateLeft : secondCoordinateLeft;
+            float* const coordinateRight = direction == 0
+                ? firstCoordinateRight : secondCoordinateRight;
 
-        const int gaussianRadius = static_cast<int>(
-            std::ceil(3.0 * parameters.wrappedPhaseGaussianSigma));
-        const float sigma = static_cast<float>(
-            parameters.wrappedPhaseGaussianSigma);
-        const float inverseTwoSigmaSquared = 0.5F / (sigma * sigma);
+            if (bytesPerPixel == 1) {
+                rawPhaseComponentsKernel<<<
+                    leftPhaseBlockCount, kThreadCount, 0, context->stream>>>(
+                    deviceImages.data() + leftInputOffsetBytes,
+                    leftPixelCount, componentsLeft);
+                rawPhaseComponentsKernel<<<
+                    rightPhaseBlockCount, kThreadCount, 0, context->stream>>>(
+                    deviceImages.data() + rightDirectionInputOffsetBytes,
+                    rightPixelCount, componentsRight);
+            } else {
+                rawPhaseComponentsKernel<<<
+                    leftPhaseBlockCount, kThreadCount, 0, context->stream>>>(
+                    reinterpret_cast<const std::uint16_t*>(
+                        deviceImages.data() + leftInputOffsetBytes),
+                    leftPixelCount, componentsLeft);
+                rawPhaseComponentsKernel<<<
+                    rightPhaseBlockCount, kThreadCount, 0, context->stream>>>(
+                    reinterpret_cast<const std::uint16_t*>(
+                        deviceImages.data() + rightDirectionInputOffsetBytes),
+                    rightPixelCount, componentsRight);
+            }
+            if (!checkCuda(cudaGetLastError(),
+                           "launch raw C/S kernels", errorMessage)) {
+                return false;
+            }
 
-        if (bytesPerPixel == 1) {
-            gaussianHorizontalPhaseKernel<<<
-                leftPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                deviceImages.data(), regions[0].width, regions[0].height,
-                gaussianRadius, inverseTwoSigmaSquared, validMaskLeft,
-                horizontalPhaseComponentsLeft, horizontalPhaseWeightLeft);
-            gaussianHorizontalPhaseKernel<<<
-                rightPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                deviceImages.data() + rightInputOffsetBytes,
-                regions[1].width, regions[1].height,
-                gaussianRadius, inverseTwoSigmaSquared, validMaskRight,
-                horizontalPhaseComponentsRight, horizontalPhaseWeightRight);
-        } else {
-            gaussianHorizontalPhaseKernel<<<
-                leftPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                reinterpret_cast<const std::uint16_t*>(deviceImages.data()),
-                regions[0].width, regions[0].height,
-                gaussianRadius, inverseTwoSigmaSquared, validMaskLeft,
-                horizontalPhaseComponentsLeft, horizontalPhaseWeightLeft);
-            gaussianHorizontalPhaseKernel<<<
-                rightPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-                reinterpret_cast<const std::uint16_t*>(
-                    deviceImages.data() + rightInputOffsetBytes),
-                regions[1].width, regions[1].height,
-                gaussianRadius, inverseTwoSigmaSquared, validMaskRight,
-                horizontalPhaseComponentsRight, horizontalPhaseWeightRight);
-        }
-        if (!checkCuda(cudaGetLastError(),
-                       "launch horizontal wrapped-phase Gaussian kernels",
-                       errorMessage)) {
-            return false;
-        }
+            if (!enhancePhaseComponents(componentsLeft, wrappedPhaseLeft, regions[0].width,
+                    regions[0].height, parameters.phaseEnhancement,
+                    context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                || !enhancePhaseComponents(componentsRight, wrappedPhaseRight, regions[1].width,
+                    regions[1].height, parameters.phaseEnhancement,
+                    context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) {
+                return false;
+            }
 
-        const float minimumModulationAfterFilter = static_cast<float>(
-            parameters.minimumModulationAfterFilter[0]);
-        gaussianVerticalWrappedPhaseKernel<<<
-            leftPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-            horizontalPhaseComponentsLeft, horizontalPhaseWeightLeft,
-            regions[0].width, regions[0].height,
-            gaussianRadius, inverseTwoSigmaSquared,
-            minimumModulationAfterFilter, wrappedPhaseLeft, validMaskLeft);
-        gaussianVerticalWrappedPhaseKernel<<<
-            rightPhaseBlockCount, kThreadCount, 0, context->stream>>>(
-            horizontalPhaseComponentsRight, horizontalPhaseWeightRight,
-            regions[1].width, regions[1].height,
-            gaussianRadius, inverseTwoSigmaSquared,
-            minimumModulationAfterFilter, wrappedPhaseRight, validMaskRight);
-        if (!checkCuda(cudaGetLastError(),
-                       "launch vertical wrapped-phase Gaussian kernels",
-                       errorMessage)) {
-            return false;
-        }
-        launchSolveProjectorCoordinate(
-            leftPhaseBlockCount, context->stream,
-            wrappedPhaseLeft, leftPixelCount, validMaskLeft,
-            heterodyneParameters[0],
-            parameters.enableHeterodyneResidualRejection[0],
-            firstCoordinateLeft);
-        launchSolveProjectorCoordinate(
-            rightPhaseBlockCount, context->stream,
-            wrappedPhaseRight, rightPixelCount, validMaskRight,
-            heterodyneParameters[0],
-            parameters.enableHeterodyneResidualRejection[0],
-            firstCoordinateRight);
-        if (!checkCuda(cudaGetLastError(),
-                       "launch filtered projector-coordinate heterodyne kernels",
-                       errorMessage)) {
-            return false;
+            launchSolveProjectorCoordinate(
+                leftPhaseBlockCount, context->stream,
+                wrappedPhaseLeft, leftPixelCount, requirePreviouslyValid,
+                validMaskLeft, heterodyneParameters[direction],
+                parameters.enableHeterodyneResidualRejection[direction],
+                coordinateLeft);
+            launchSolveProjectorCoordinate(
+                rightPhaseBlockCount, context->stream,
+                wrappedPhaseRight, rightPixelCount, requirePreviouslyValid,
+                validMaskRight, heterodyneParameters[direction],
+                parameters.enableHeterodyneResidualRejection[direction],
+                coordinateRight);
+            if (!checkCuda(cudaGetLastError(),
+                           "launch filtered projector-coordinate heterodyne kernels",
+                           errorMessage)) {
+                return false;
+            }
         }
     } else {
         if (bytesPerPixel == 1) {
             launchUnfilteredPhaseAndProjectorCoordinate(
                 leftPhaseBlockCount, context->stream,
                 deviceImages.data(), leftPixelCount,
-                minimumModulationBeforeFilter, heterodyneParameters[0], false,
+                heterodyneParameters[0], false,
                 parameters.enableHeterodyneResidualRejection[0],
                 validMaskLeft, firstCoordinateLeft);
             launchUnfilteredPhaseAndProjectorCoordinate(
                 rightPhaseBlockCount, context->stream,
                 deviceImages.data() + rightInputOffsetBytes,
-                rightPixelCount, minimumModulationBeforeFilter,
-                heterodyneParameters[0], false,
+                rightPixelCount, heterodyneParameters[0], false,
                 parameters.enableHeterodyneResidualRejection[0],
                 validMaskRight, firstCoordinateRight);
         } else {
             launchUnfilteredPhaseAndProjectorCoordinate(
                 leftPhaseBlockCount, context->stream,
                 reinterpret_cast<const std::uint16_t*>(deviceImages.data()),
-                leftPixelCount, minimumModulationBeforeFilter,
-                heterodyneParameters[0], false,
+                leftPixelCount, heterodyneParameters[0], false,
                 parameters.enableHeterodyneResidualRejection[0], validMaskLeft,
                 firstCoordinateLeft);
             launchUnfilteredPhaseAndProjectorCoordinate(
                 rightPhaseBlockCount, context->stream,
                 reinterpret_cast<const std::uint16_t*>(
                     deviceImages.data() + rightInputOffsetBytes),
-                rightPixelCount, minimumModulationBeforeFilter,
-                heterodyneParameters[0], false,
+                rightPixelCount, heterodyneParameters[0], false,
                 parameters.enableHeterodyneResidualRejection[0], validMaskRight,
                 firstCoordinateRight);
         }
@@ -2257,21 +2188,17 @@ bool run(Context* context,
         }
 
         if (parameters.useDualPhase) {
-            const float secondMinimumModulation = static_cast<float>(
-                parameters.minimumModulationBeforeFilter[1]);
             if (bytesPerPixel == 1) {
                 launchUnfilteredPhaseAndProjectorCoordinate(
                     leftPhaseBlockCount, context->stream,
                     deviceImages.data() + leftSecondInputOffsetBytes,
-                    leftPixelCount, secondMinimumModulation,
-                    heterodyneParameters[1], true,
+                    leftPixelCount, heterodyneParameters[1], true,
                     parameters.enableHeterodyneResidualRejection[1],
                     validMaskLeft, secondCoordinateLeft);
                 launchUnfilteredPhaseAndProjectorCoordinate(
                     rightPhaseBlockCount, context->stream,
                     deviceImages.data() + rightSecondInputOffsetBytes,
-                    rightPixelCount, secondMinimumModulation,
-                    heterodyneParameters[1], true,
+                    rightPixelCount, heterodyneParameters[1], true,
                     parameters.enableHeterodyneResidualRejection[1],
                     validMaskRight, secondCoordinateRight);
             } else {
@@ -2279,16 +2206,14 @@ bool run(Context* context,
                     leftPhaseBlockCount, context->stream,
                     reinterpret_cast<const std::uint16_t*>(
                         deviceImages.data() + leftSecondInputOffsetBytes),
-                    leftPixelCount, secondMinimumModulation,
-                    heterodyneParameters[1], true,
+                    leftPixelCount, heterodyneParameters[1], true,
                     parameters.enableHeterodyneResidualRejection[1],
                     validMaskLeft, secondCoordinateLeft);
                 launchUnfilteredPhaseAndProjectorCoordinate(
                     rightPhaseBlockCount, context->stream,
                     reinterpret_cast<const std::uint16_t*>(
                         deviceImages.data() + rightSecondInputOffsetBytes),
-                    rightPixelCount, secondMinimumModulation,
-                    heterodyneParameters[1], true,
+                    rightPixelCount, heterodyneParameters[1], true,
                     parameters.enableHeterodyneResidualRejection[1],
                     validMaskRight, secondCoordinateRight);
             }
@@ -2299,6 +2224,7 @@ bool run(Context* context,
             }
         }
     }
+
 
     GridParameters grid{};
     grid.firstBinSize = parameters.projectorCoordinateBinSizePixels[0];
@@ -2352,6 +2278,8 @@ bool run(Context* context,
     DeviceBuffer<std::int32_t> matchedRightIndex;
     DeviceBuffer<float> matchedCost;
     DeviceBuffer<float> refinedRightRectifiedX;
+    DeviceBuffer<std::uint8_t> epipolarAccepted;
+    DeviceBuffer<std::uint32_t> subpixelRefinedCount;
     DeviceBuffer<std::uint32_t> compactPointCount;
     if (!cellCounts.allocate(cellCount, errorMessage)
         || !cellOffsets.allocate(static_cast<std::size_t>(cellCount) + 1,
@@ -2361,10 +2289,17 @@ bool run(Context* context,
         || !matchedRightIndex.allocate(leftPixelCount, errorMessage)
         || !matchedCost.allocate(leftPixelCount, errorMessage)
         || !refinedRightRectifiedX.allocate(leftPixelCount, errorMessage)
+        || !subpixelRefinedCount.allocate(9, errorMessage)
         || !context->rawPointCloud.allocate(leftPixelCount, errorMessage)
         || !compactPointCount.allocate(1, errorMessage)) {
         return false;
     }
+
+    const bool useJoint = parameters.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint;
+    if (useJoint && !epipolarAccepted.allocate(leftPixelCount, errorMessage)) return false;
+
+    if (parameters.retainOrganizedPointMap && context->organizedPointMap.count() < leftPixelCount
+        && !context->organizedPointMap.allocate(leftPixelCount, errorMessage)) return false;
 
     std::size_t scanTempBytes = 0;
     if (!checkCuda(cub::DeviceScan::ExclusiveSum(nullptr, scanTempBytes,
@@ -2476,6 +2411,11 @@ bool run(Context* context,
         return false;
     }
 
+    if (!checkCuda(cudaMemsetAsync(subpixelRefinedCount.data(), 0,
+                                   9 * sizeof(std::uint32_t), context->stream),
+                   "clear subpixel refinement count", errorMessage)) {
+        return false;
+    }
     refineMatchedRightCoordinateKernel<<<leftPixelBlockCount, kThreadCount, 0,
                                           context->stream>>>(
         firstCoordinateLeft,
@@ -2493,14 +2433,32 @@ bool run(Context* context,
         context->coordinateLutWidth,
         context->coordinateLutHeight,
         parameters.useDualPhase,
+        useJoint ? SubpixelRefinementMethod::EpipolarPlane1D : parameters.subpixelMethod,
         parameters.projectorCoordinateSearchRadiusPixels[0],
         secondSearchRadius,
         matchedCost.data(),
-        refinedRightRectifiedX.data());
+        refinedRightRectifiedX.data(),
+        subpixelRefinedCount.data(),
+        subpixelRefinedCount.data() + 1,
+        subpixelRefinedCount.data() + 2,
+        subpixelRefinedCount.data() + 3,
+        useJoint ? epipolarAccepted.data() : nullptr);
     if (!checkCuda(cudaGetLastError(),
                    "launch local Jacobian subpixel refinement kernel",
                    errorMessage)) {
         return false;
+    }
+
+    if (useJoint) {
+        refineDisparityPlaneKernel<<<leftPixelBlockCount, kThreadCount, 0, context->stream>>>(
+            firstCoordinateLeft, firstCoordinateRight, secondCoordinateLeft, secondCoordinateRight,
+            rectifiedXLeftLut, rectifiedYLeftLut, rectifiedXRightLut, rectifiedYRightLut,
+            validMaskLeft, validMaskRight, matchedRightIndex.data(), epipolarAccepted.data(),
+            leftPixelCount, regions[0], regions[1], context->coordinateLutWidth,
+            parameters.useDualPhase, parameters.disparityPlane, parameters.epipolarSearchRadiusPixels,
+            parameters.projectorCoordinateSearchRadiusPixels[0], secondSearchRadius,
+            refinedRightRectifiedX.data(), matchedCost.data(), subpixelRefinedCount.data());
+        if (!checkCuda(cudaGetLastError(), "launch joint disparity-plane refinement", errorMessage)) return false;
     }
 
     if (!checkCuda(cudaMemsetAsync(compactPointCount.data(), 0,
@@ -2519,7 +2477,8 @@ bool run(Context* context,
         regions[0],
         context->coordinateLutWidth,
         context->rawPointCloud.data(),
-        compactPointCount.data());
+        compactPointCount.data(),
+        parameters.retainOrganizedPointMap ? context->organizedPointMap.data() : nullptr);
     if (!checkCuda(cudaGetLastError(), "launch GPU point-cloud triangulation kernel",
                    errorMessage)) {
         return false;
@@ -2528,6 +2487,7 @@ bool run(Context* context,
     output->rightIndexForLeft.resize(leftPixelCount);
     output->matchCost.resize(leftPixelCount);
     std::uint32_t hostPointCount = 0;
+    std::uint32_t hostSubpixelCounts[9]{};
     if (!checkCuda(cudaMemcpyAsync(output->rightIndexForLeft.data(),
                                    matchedRightIndex.data(),
                                     leftPixelCount * sizeof(std::int32_t),
@@ -2540,6 +2500,12 @@ bool run(Context* context,
                                       cudaMemcpyDeviceToHost,
                                       context->stream),
                        "download stereo match costs", errorMessage)
+        || !checkCuda(cudaMemcpyAsync(hostSubpixelCounts,
+                                      subpixelRefinedCount.data(),
+                                      sizeof(hostSubpixelCounts),
+                                      cudaMemcpyDeviceToHost,
+                                      context->stream),
+                      "download subpixel refinement count", errorMessage)
         || !checkCuda(cudaMemcpyAsync(&hostPointCount,
                                       compactPointCount.data(),
                                       sizeof(hostPointCount),
@@ -2563,9 +2529,20 @@ bool run(Context* context,
         return false;
     }
     context->rawPointCloudCount = hostPointCount;
+    context->organizedRegion = regions[0];
+    context->organizedPointsReady = parameters.retainOrganizedPointMap;
     context->pointCloudReady = true;
     context->filteredPointCloudActive = false;
     output->pointCloudCount = hostPointCount;
+    output->subpixelRefinedCount = hostSubpixelCounts[0];
+    output->planeRefinedCount = hostSubpixelCounts[1];
+    output->quadraticRefinedCount = hostSubpixelCounts[2];
+    output->epipolarRefinedCount = hostSubpixelCounts[3];
+    output->jointRefinedCount = hostSubpixelCounts[4];
+    output->jointFallbackCount = hostSubpixelCounts[5];
+    output->jointSupportFailureCount = hostSubpixelCounts[6];
+    output->jointSolverFailureCount = hostSubpixelCounts[7];
+    output->jointAcceptanceFailureCount = hostSubpixelCounts[8];
     return true;
 }
 
@@ -2746,6 +2723,35 @@ bool downloadPointCloud(const Context* context,
     return true;
 }
 
+bool computePointCloudResidualMap(Context* context, const PointCloudResidualOptions& options,
+    std::vector<float>* residuals, std::vector<std::uint8_t>* statuses, std::string* errorMessage,
+    std::vector<Point3D>* normals)
+{
+    if (!context || !residuals || !statuses || !context->pointCloudReady || !context->organizedPointsReady) {
+        setError(errorMessage, "No organized left-pixel XYZ map is available for evaluation."); return false;
+    }
+    residuals->clear(); statuses->clear();
+    return context->pointResidualWorkspace.apply(context->organizedPointMap.data(),
+        context->organizedRegion.width, context->organizedRegion.height, options, context->stream,
+        residuals, statuses, errorMessage, normals);
+}
+
+bool downloadOrganizedPointMap(const Context* context, std::vector<Point3D>* points,
+                               std::string* errorMessage)
+{
+    if (!context || !points || !context->pointCloudReady || !context->organizedPointsReady) {
+        setError(errorMessage, "No organized XYZ map is available."); return false;
+    }
+    const std::size_t count = std::size_t(context->organizedRegion.width) * context->organizedRegion.height;
+    points->resize(count);
+    if (!checkCuda(cudaMemcpyAsync(points->data(), context->organizedPointMap.data(), count * sizeof(Point3D),
+        cudaMemcpyDeviceToHost, context->stream), "download organized XYZ", errorMessage)
+        || !checkCuda(cudaStreamSynchronize(context->stream), "wait for organized XYZ", errorMessage)) {
+        points->clear(); return false;
+    }
+    return true;
+}
+
 bool hasPointCloud(const Context* context)
 {
     return context != nullptr && context->pointCloudReady;
@@ -2774,29 +2780,14 @@ bool computeProjectorCoordinateMaps(
                  "Invalid CUDA context, image buffer, or projector-coordinate output.");
         return false;
     }
-    output->directionCount = 0;
-    for (auto& cameraMaps : output->maps) {
-        for (auto& map : cameraMaps) {
-            map.clear();
-        }
-    }
-    for (auto& cameraMaps : output->wrappedPhaseMaps) {
-        for (auto& directionMaps : cameraMaps) {
-            for (auto& map : directionMaps) {
-                map.clear();
-            }
-        }
-    }
-    if (bytesPerPixel != 1 && bytesPerPixel != 2) {
+    *output = ProjectorCoordinateOutput{};
+    if (parameters.useWrappedPhases ? bytesPerPixel != sizeof(float)
+                                    : (bytesPerPixel != 1 && bytesPerPixel != 2)) {
         setError(errorMessage,
                  "The phase kernel supports only 8-bit or 16-bit grayscale images.");
         return false;
     }
-    if (parameters.enableWrappedPhaseGaussianFilter) {
-        setError(errorMessage,
-                 "Projector-coordinate map output currently supports only the unfiltered path.");
-        return false;
-    }
+    if (!validatePhaseEnhancement(parameters.phaseEnhancement, errorMessage)) return false;
 
     const int directionCount = parameters.useDualPhase ? kDirectionCount : 1;
     std::array<HeterodyneParameters, kDirectionCount> heterodyneParameters{};
@@ -2829,7 +2820,8 @@ bool computeProjectorCoordinateMaps(
     const std::size_t leftPixelCount = pixelCounts[0];
     const std::size_t rightPixelCount = pixelCounts[1];
     const std::size_t totalPixelCount = leftPixelCount + rightPixelCount;
-    const int planesPerCamera = directionCount * kPlanesPerCamera;
+    const int planesPerDirection = parameters.useWrappedPhases ? kFrequencyCount : kPlanesPerCamera;
+    const int planesPerCamera = directionCount * planesPerDirection;
     if (totalPixelCount == 0
         || totalPixelCount > std::numeric_limits<std::size_t>::max()
                                 / (planesPerCamera * bytesPerPixel)
@@ -2845,10 +2837,10 @@ bool computeProjectorCoordinateMaps(
     const std::size_t rightInputOffsetBytes
         = planesPerCamera * leftPixelCount * bytesPerPixel;
     const std::size_t leftSecondInputOffsetBytes
-        = kPlanesPerCamera * leftPixelCount * bytesPerPixel;
+        = planesPerDirection * leftPixelCount * bytesPerPixel;
     const std::size_t rightSecondInputOffsetBytes
         = rightInputOffsetBytes
-        + kPlanesPerCamera * rightPixelCount * bytesPerPixel;
+        + planesPerDirection * rightPixelCount * bytesPerPixel;
 
     int deviceCount = 0;
     if (!checkCuda(cudaGetDeviceCount(&deviceCount), "cudaGetDeviceCount",
@@ -2866,8 +2858,8 @@ bool computeProjectorCoordinateMaps(
     DeviceBuffer<std::uint8_t> deviceImages;
     DeviceBuffer<float> projectorCoordinates;
     DeviceBuffer<float> wrappedPhases;
+    DeviceBuffer<float2> phaseComponents;
     DeviceBuffer<std::uint8_t> validMask;
-    DeviceBuffer<std::uint8_t> wrappedPhaseValidMask;
     if (!deviceImages.allocate(inputBytes, errorMessage)
         || !projectorCoordinates.allocate(
             static_cast<std::size_t>(directionCount) * totalPixelCount,
@@ -2876,8 +2868,8 @@ bool computeProjectorCoordinateMaps(
             static_cast<std::size_t>(directionCount) * kFrequencyCount
                 * totalPixelCount,
             errorMessage)
-        || !validMask.allocate(totalPixelCount, errorMessage)
-        || !wrappedPhaseValidMask.allocate(totalPixelCount, errorMessage)) {
+        || !phaseComponents.allocate(directionCount * kFrequencyCount * totalPixelCount, errorMessage)
+        || !validMask.allocate(totalPixelCount, errorMessage)) {
         return false;
     }
 
@@ -2900,10 +2892,6 @@ bool computeProjectorCoordinateMaps(
         : nullptr;
     std::uint8_t* const validMaskLeft = validMask.data();
     std::uint8_t* const validMaskRight = validMask.data() + leftPixelCount;
-    std::uint8_t* const wrappedPhaseValidMaskLeft
-        = wrappedPhaseValidMask.data();
-    std::uint8_t* const wrappedPhaseValidMaskRight
-        = wrappedPhaseValidMask.data() + leftPixelCount;
     const int leftBlockCount = static_cast<int>(
         (leftPixelCount + kThreadCount - 1) / kThreadCount);
     const int rightBlockCount = static_cast<int>(
@@ -2911,108 +2899,85 @@ bool computeProjectorCoordinateMaps(
 
     const auto launchDirection = [&](int direction,
                                      bool requirePreviouslyValid,
-                                     const std::uint8_t* leftInput,
-                                     const std::uint8_t* rightInput,
-                                     float* leftOutput,
-                                     float* rightOutput) {
-        const float minimumModulation = static_cast<float>(
-            parameters.minimumModulationBeforeFilter[direction]);
-        const bool rejectByResidual
-            = parameters.enableHeterodyneResidualRejection[direction];
-        if (bytesPerPixel == 1) {
-            launchUnfilteredPhaseAndProjectorCoordinate(
-                leftBlockCount, context->stream,
-                leftInput, leftPixelCount, minimumModulation,
-                heterodyneParameters[direction], requirePreviouslyValid,
-                rejectByResidual,
-                validMaskLeft, leftOutput);
-            launchUnfilteredPhaseAndProjectorCoordinate(
-                rightBlockCount, context->stream,
-                rightInput, rightPixelCount, minimumModulation,
-                heterodyneParameters[direction], requirePreviouslyValid,
-                rejectByResidual,
-                validMaskRight, rightOutput);
+                                     float* leftOutput, float* rightOutput) {
+        float* leftPhases = wrappedPhases.data()
+            + static_cast<std::size_t>(direction) * kFrequencyCount * totalPixelCount;
+        float* rightPhases = leftPhases + kFrequencyCount * leftPixelCount;
+        if (parameters.useWrappedPhases) {
+            const std::size_t leftOffset = direction * kFrequencyCount * leftPixelCount * sizeof(float);
+            const std::size_t rightOffset = rightInputOffsetBytes
+                + direction * kFrequencyCount * rightPixelCount * sizeof(float);
+            float2* components = phaseComponents.data()
+                + static_cast<std::size_t>(direction) * kFrequencyCount * totalPixelCount;
+            if (!enhanceImportedPhases(reinterpret_cast<const float*>(deviceImages.data() + leftOffset),
+                    components, leftPhases, regions[0].width, regions[0].height,
+                    parameters.phaseEnhancement, context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                || !enhanceImportedPhases(reinterpret_cast<const float*>(deviceImages.data() + rightOffset),
+                    components + kFrequencyCount * leftPixelCount, rightPhases, regions[1].width, regions[1].height,
+                    parameters.phaseEnhancement, context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) return false;
         } else {
-            launchUnfilteredPhaseAndProjectorCoordinate(
-                leftBlockCount, context->stream,
-                reinterpret_cast<const std::uint16_t*>(leftInput),
-                leftPixelCount, minimumModulation,
-                heterodyneParameters[direction], requirePreviouslyValid,
-                rejectByResidual,
-                validMaskLeft, leftOutput);
-            launchUnfilteredPhaseAndProjectorCoordinate(
-                rightBlockCount, context->stream,
-                reinterpret_cast<const std::uint16_t*>(rightInput),
-                rightPixelCount, minimumModulation,
-                heterodyneParameters[direction], requirePreviouslyValid,
-                rejectByResidual,
-                validMaskRight, rightOutput);
+            float2* components = phaseComponents.data()
+                + static_cast<std::size_t>(direction) * kFrequencyCount * totalPixelCount;
+            if (!enhancePhaseComponents(components, leftPhases, regions[0].width, regions[0].height,
+                    parameters.phaseEnhancement,
+                    context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                || !enhancePhaseComponents(components + kFrequencyCount * leftPixelCount,
+                    rightPhases, regions[1].width, regions[1].height,
+                    parameters.phaseEnhancement,
+                    context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) return false;
         }
+        launchSolveProjectorCoordinate(leftBlockCount, context->stream, leftPhases,
+            leftPixelCount, requirePreviouslyValid, validMaskLeft,
+            heterodyneParameters[direction], parameters.enableHeterodyneResidualRejection[direction],
+            leftOutput);
+        launchSolveProjectorCoordinate(rightBlockCount, context->stream, rightPhases,
+            rightPixelCount, requirePreviouslyValid, validMaskRight,
+            heterodyneParameters[direction], parameters.enableHeterodyneResidualRejection[direction],
+            rightOutput);
+        return checkCuda(cudaGetLastError(), "solve enhanced phase maps", errorMessage);
     };
 
-    const auto launchWrappedPhaseDirection = [&](
-        int direction,
-        const std::uint8_t* leftInput,
+    const auto launchPhaseComponentsDirection = [&](
+        int direction, const std::uint8_t* leftInput,
         const std::uint8_t* rightInput) {
-        const float minimumModulation = static_cast<float>(
-            parameters.minimumModulationBeforeFilter[direction]);
-        float* const leftOutput = wrappedPhases.data()
-            + static_cast<std::size_t>(direction) * kFrequencyCount
-                * totalPixelCount;
-        float* const rightOutput = leftOutput
+        float2* const leftOutput = phaseComponents.data()
+            + static_cast<std::size_t>(direction) * kFrequencyCount * totalPixelCount;
+        float2* const rightOutput = leftOutput
             + kFrequencyCount * leftPixelCount;
         if (bytesPerPixel == 1) {
-            preFilterModulationKernel<<<
+            rawPhaseComponentsKernel<<<
                 leftBlockCount, kThreadCount, 0, context->stream>>>(
-                leftInput, leftPixelCount, minimumModulation,
-                wrappedPhaseValidMaskLeft);
-            preFilterModulationKernel<<<
-                rightBlockCount, kThreadCount, 0, context->stream>>>(
-                rightInput, rightPixelCount, minimumModulation,
-                wrappedPhaseValidMaskRight);
-            rawWrappedPhaseKernel<<<
-                leftBlockCount, kThreadCount, 0, context->stream>>>(
-                leftInput, leftPixelCount, wrappedPhaseValidMaskLeft,
+                leftInput, leftPixelCount,
                 leftOutput);
-            rawWrappedPhaseKernel<<<
+            rawPhaseComponentsKernel<<<
                 rightBlockCount, kThreadCount, 0, context->stream>>>(
-                rightInput, rightPixelCount, wrappedPhaseValidMaskRight,
+                rightInput, rightPixelCount,
                 rightOutput);
         } else {
             const auto* leftInput16
                 = reinterpret_cast<const std::uint16_t*>(leftInput);
             const auto* rightInput16
                 = reinterpret_cast<const std::uint16_t*>(rightInput);
-            preFilterModulationKernel<<<
+            rawPhaseComponentsKernel<<<
                 leftBlockCount, kThreadCount, 0, context->stream>>>(
-                leftInput16, leftPixelCount, minimumModulation,
-                wrappedPhaseValidMaskLeft);
-            preFilterModulationKernel<<<
-                rightBlockCount, kThreadCount, 0, context->stream>>>(
-                rightInput16, rightPixelCount, minimumModulation,
-                wrappedPhaseValidMaskRight);
-            rawWrappedPhaseKernel<<<
-                leftBlockCount, kThreadCount, 0, context->stream>>>(
-                leftInput16, leftPixelCount, wrappedPhaseValidMaskLeft,
+                leftInput16, leftPixelCount,
                 leftOutput);
-            rawWrappedPhaseKernel<<<
+            rawPhaseComponentsKernel<<<
                 rightBlockCount, kThreadCount, 0, context->stream>>>(
-                rightInput16, rightPixelCount, wrappedPhaseValidMaskRight,
+                rightInput16, rightPixelCount,
                 rightOutput);
         }
     };
 
-    launchWrappedPhaseDirection(
+    if (!parameters.useWrappedPhases) launchPhaseComponentsDirection(
         0, deviceImages.data(), deviceImages.data() + rightInputOffsetBytes);
     if (!checkCuda(cudaGetLastError(),
-                   "launch first-direction wrapped-phase kernels",
+                   "launch first-direction C/S kernels",
                    errorMessage)) {
         return false;
     }
-    launchDirection(0, false,
-                    deviceImages.data(),
-                    deviceImages.data() + rightInputOffsetBytes,
-                    firstCoordinateLeft, firstCoordinateRight);
+    if (!launchDirection(0, false,
+                    firstCoordinateLeft, firstCoordinateRight)) return false;
     if (!checkCuda(cudaGetLastError(),
                    "launch first-direction projector-coordinate kernels",
                    errorMessage)) {
@@ -3020,19 +2985,16 @@ bool computeProjectorCoordinateMaps(
     }
 
     if (parameters.useDualPhase) {
-        launchWrappedPhaseDirection(
-            1,
-            deviceImages.data() + leftSecondInputOffsetBytes,
+        if (!parameters.useWrappedPhases) launchPhaseComponentsDirection(
+            1, deviceImages.data() + leftSecondInputOffsetBytes,
             deviceImages.data() + rightSecondInputOffsetBytes);
         if (!checkCuda(cudaGetLastError(),
-                       "launch second-direction wrapped-phase kernels",
+                       "launch second-direction C/S kernels",
                        errorMessage)) {
             return false;
         }
-        launchDirection(1, true,
-                        deviceImages.data() + leftSecondInputOffsetBytes,
-                        deviceImages.data() + rightSecondInputOffsetBytes,
-                        secondCoordinateLeft, secondCoordinateRight);
+        if (!launchDirection(1, true,
+                        secondCoordinateLeft, secondCoordinateRight)) return false;
         if (!checkCuda(cudaGetLastError(),
                        "launch second-direction projector-coordinate kernels",
                        errorMessage)) {
@@ -3053,6 +3015,7 @@ bool computeProjectorCoordinateMaps(
             return false;
         }
     }
+
 
     output->directionCount = directionCount;
     for (int side = 0; side < kCameraCount; ++side) {
@@ -3106,6 +3069,13 @@ bool computeProjectorCoordinateMaps(
             }
         }
     }
+    std::vector<float2> enhancedComponents(directionCount * kFrequencyCount * totalPixelCount);
+    if (!checkCuda(cudaMemcpyAsync(enhancedComponents.data(), phaseComponents.data(),
+            enhancedComponents.size() * sizeof(float2), cudaMemcpyDeviceToHost, context->stream),
+            "download enhanced C/S components", errorMessage)) {
+        output->directionCount = 0;
+        return false;
+    }
     if (!checkCuda(cudaStreamSynchronize(context->stream),
                    "wait for projector-coordinate map download",
                    errorMessage)) {
@@ -3124,6 +3094,21 @@ bool computeProjectorCoordinateMaps(
         }
         return false;
     }
+    for (int side = 0; side < kCameraCount; ++side)
+        for (int direction = 0; direction < directionCount; ++direction)
+            for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
+                auto& cosine = output->cosineComponentMaps[side][direction][frequency];
+                auto& sine = output->sineComponentMaps[side][direction][frequency];
+                cosine.resize(pixelCounts[side]);
+                sine.resize(pixelCounts[side]);
+                const std::size_t offset = static_cast<std::size_t>(direction) * kFrequencyCount * totalPixelCount
+                    + (side == 0 ? 0 : kFrequencyCount * leftPixelCount)
+                    + static_cast<std::size_t>(frequency) * pixelCounts[side];
+                for (std::size_t p = 0; p < pixelCounts[side]; ++p) {
+                    cosine[p] = enhancedComponents[offset + p].x;
+                    sine[p] = enhancedComponents[offset + p].y;
+                }
+            }
     return true;
 }
 

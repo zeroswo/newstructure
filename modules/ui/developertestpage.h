@@ -1,15 +1,20 @@
 #ifndef DEVELOPERTESTPAGE_H
 #define DEVELOPERTESTPAGE_H
 
+#include <opencv2/core/mat.hpp>
 #include <QImage>
 #include <QRect>
+#include <QPointer>
 #include <QWidget>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <vector>
 
+class PhaseEnhancementEditor;
+class DisparityPlaneEditor;
 class ImageView;
 class ThreeFrequencyFourStepReconstructor;
 class QCheckBox;
@@ -18,8 +23,13 @@ class QDoubleSpinBox;
 class QGroupBox;
 class QLabel;
 class QLineEdit;
+class QListWidget;
 class QPushButton;
 class QSpinBox;
+class QStackedWidget;
+class QTextEdit;
+class QThread;
+namespace cv { class Mat; }
 
 class DeveloperTestPage : public QWidget
 {
@@ -30,6 +40,14 @@ public:
     ~DeveloperTestPage() override;
 
 private:
+    friend struct TiffPhaseUiTest;
+    friend struct DisparityPlaneUiTest;
+    bool phaseInputMode() const;
+    void switchInputMode();
+    friend struct ModulationBandsUiTest;
+    friend struct PointResidualUiTest;
+    friend struct PhaseTuningUiTest;
+    friend struct ImageFftUiTest;
     enum class DisplayMapKind
     {
         ProjectorCoordinate,
@@ -38,7 +56,10 @@ private:
         SignedScalar,
         GrayscaleScalar,
         GrayscaleZeroBased,
-        GrayscaleSigned
+        GrayscaleSigned,
+        ModulationBands,
+        PointCloudNormalResidual,
+        PointCloudFitStatus
     };
 
     enum class DiagnosticMapKind
@@ -49,7 +70,8 @@ private:
         SineComponent,
         Modulation,
         Residual,
-        NormalizedResidual
+        NormalizedResidual,
+        ModulationBands
     };
 
     struct DisplayMap
@@ -57,35 +79,48 @@ private:
         QString name;
         QString fileBaseName;
         QString unit;
+        QString detail;
         DisplayMapKind kind = DisplayMapKind::ProjectorCoordinate;
         int cameraSide = 0;
         int width = 0;
         int height = 0;
+        QRect dataRegion; ///< Actual calculation ROI, fixed when this result is generated.
         std::size_t evaluatedPixelCount = 0;
         std::size_t validPixelCount = 0;
         float minimum = 0.0F;
         float maximum = 0.0F;
         bool phaseDependent = true;
+        std::array<double, 2> modulationBandThresholds{};
+        std::array<std::size_t, 3> modulationBandCounts{};
         std::vector<float> values;
         QImage preview;
     };
 
     void buildUi();
-    QWidget* createControlPanel(QWidget* parent);
+    QWidget* createPathPanel(QWidget* parent);
+    QWidget* createParameterPanel(QWidget* parent);
+    QWidget* createWorkflowPanel(QWidget* parent);
+    QWidget* createExecutionPanel(QWidget* parent);
     QWidget* createDisplayPanel(QWidget* parent);
+    void setStatus(const QString& message);
     void connectUi();
     void selectDataDirectory();
-    void selectDifferenceImage(int imageIndex);
-    void computeImageDifference();
     bool loadDataDirectory(const QString& rootPath);
     void computePhaseMaps();
+    void computePointResidual();
+    void runAutomaticTuning();
+    bool calculationRegion(int cameraSide, QRect* region, QString* errorMessage) const;
     void computeDiagnosticMap(DiagnosticMapKind kind);
     void updateModeUi();
     void updateAvailableActions();
     void updateDisplayedMap();
     void showSourceImage();
+    void analyzeCurrentImageFft();
+    bool currentFftInput(cv::Mat* input, QString* source, QRect* region,
+                         QString* note, QString* error) const;
     int storeDisplayMap(DisplayMap map);
-    void clearPhaseMaps(const QString& reason = QString());
+    void clearPhaseMaps(const QString& reason = QString(), bool onlyPointResidual = false);
+    void updateModulationBandControls();
     void handleRoiSelected(const QRect& roi);
     void clearCurrentRoi();
     void saveCurrentDisplayedImage();
@@ -113,10 +148,13 @@ private:
                               int originY,
                               int regionWidth,
                               int regionHeight,
-                              std::vector<float> values) const;
+                              std::vector<float> values,
+                              float displayUpperBound = 0.0F) const;
 
     QLineEdit* dataDirectoryEdit_ = nullptr;
     QLabel* dataStatusLabel_ = nullptr;
+    QListWidget* imageList_ = nullptr;
+    QPushButton* inputModeButton_ = nullptr;
     QPushButton* selectDataDirectoryButton_ = nullptr;
     QPushButton* phaseModeButton_ = nullptr;
     QComboBox* cameraSideCombo_ = nullptr;
@@ -124,15 +162,37 @@ private:
     QComboBox* frequencyCombo_ = nullptr;
     QComboBox* phaseStepCombo_ = nullptr;
     QPushButton* showSourceButton_ = nullptr;
-    std::array<QLineEdit*, 2> differenceImageEdits_{{nullptr, nullptr}};
-    std::array<QPushButton*, 2> selectDifferenceImageButtons_{{nullptr, nullptr}};
-    QPushButton* computeDifferenceButton_ = nullptr;
+    QComboBox* parameterModeCombo_ = nullptr;
+    QStackedWidget* parameterStack_ = nullptr;
     std::array<std::array<QSpinBox*, 3>, 2> fringePeriodSpinBoxes_{};
     std::array<QCheckBox*, 2> middleOrderConsistencyCheckBoxes_{{nullptr, nullptr}};
     std::array<QCheckBox*, 2> residualCheckBoxes_{{nullptr, nullptr}};
     std::array<QDoubleSpinBox*, 2> residualSpinBoxes_{{nullptr, nullptr}};
     std::array<QDoubleSpinBox*, 2> modulationSpinBoxes_{{nullptr, nullptr}};
+    std::array<QCheckBox*, 2> modulationRegionCheckBoxes_{{nullptr, nullptr}};
+    QDoubleSpinBox* componentRelativeSizeSpinBox_ = nullptr;
     QGroupBox* projectorYParameterBox_ = nullptr;
+    PhaseEnhancementEditor* phaseEnhancementEditor_ = nullptr;
+    QGroupBox* pointResidualBox_ = nullptr;
+    QLineEdit* calibrationEdit_ = nullptr;
+    QPushButton* calibrationBrowseButton_ = nullptr;
+    QComboBox* subpixelMethodCombo_ = nullptr;
+    DisparityPlaneEditor* disparityPlaneEditor_ = nullptr;
+    std::array<QDoubleSpinBox*, 2> matchingRadiusSpinBoxes_{};
+    QDoubleSpinBox* epipolarRadiusSpinBox_ = nullptr;
+    QSpinBox* pointWindowSpinBox_ = nullptr;
+    QSpinBox* pointMinimumNeighborsSpinBox_ = nullptr;
+    QDoubleSpinBox* pointSpatialSigmaSpinBox_ = nullptr;
+    QCheckBox* pointRobustCheckBox_ = nullptr;
+    QDoubleSpinBox* pointHuberFactorSpinBox_ = nullptr;
+    QDoubleSpinBox* pointColorUpperSpinBox_ = nullptr;
+    QPushButton* pointResidualButton_ = nullptr;
+    QPushButton* automaticTuningButton_ = nullptr;
+    std::shared_ptr<std::atomic_bool> tuningCancellation_;
+    QPointer<QThread> pointWorker_;
+    std::array<QDoubleSpinBox*, 2> modulationBandThresholdSpinBoxes_{{nullptr, nullptr}};
+    QPushButton* modulationBandsButton_ = nullptr;
+    QLabel* modulationBandLegendLabel_ = nullptr;
     QPushButton* computeButton_ = nullptr;
     QPushButton* wrappedPhaseButton_ = nullptr;
     QPushButton* averageIntensityButton_ = nullptr;
@@ -144,6 +204,7 @@ private:
 
     QComboBox* mapCombo_ = nullptr;
     QPushButton* fitButton_ = nullptr;
+    QPushButton* fftButton_ = nullptr;
     QPushButton* selectRoiButton_ = nullptr;
     QPushButton* clearRoiButton_ = nullptr;
     QPushButton* saveCurrentButton_ = nullptr;
@@ -151,7 +212,10 @@ private:
     ImageView* imageView_ = nullptr;
     QLabel* mapInfoLabel_ = nullptr;
     QLabel* summaryLabel_ = nullptr;
+    QTextEdit* logBox_ = nullptr;
 
+    std::array<cv::Mat, 6> leftPhases_, rightPhases_;
+    std::array<cv::Rect, 6> leftPhaseRegions_, rightPhaseRegions_;
     std::array<QImage, 24> leftImages_;
     std::array<QImage, 24> rightImages_;
     std::array<QRect, 2> cameraRois_;
