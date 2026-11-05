@@ -3,62 +3,34 @@
 
 #include "threefrequencyfourstepreconstructor.h"
 
+#include <opencv2/imgproc.hpp>
+
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <string>
-#include <vector>
 
 namespace modulation_region {
 
-// Flood fill marks pixels on enqueue. Diagonal neighbours belong to the same
-// component. Filter relative to the largest point count, then return ONE box
-// enclosing all retained components. No per-pixel mask reaches phase filtering.
-inline cv::Rect retainedEightConnectedBounds(cv::Mat mask, double minimumRelativeSize)
+// Filter the 8-connected components by area, then enclose the survivors.
+inline cv::Rect retainedEightConnectedBounds(const cv::Mat& mask, double minimumRelativeSize)
 {
-    struct Component { cv::Rect bounds; std::size_t count; };
-    std::vector<Component> components;
-    std::size_t bestCount = 0;
-    std::vector<cv::Point> queue;
-    for (int y = 0; y < mask.rows; ++y) {
-        for (int x = 0; x < mask.cols; ++x) {
-            if (mask.at<unsigned char>(y, x) != 1) {
-                continue;
-            }
-            queue.clear();
-            queue.emplace_back(x, y);
-            mask.at<unsigned char>(y, x) = 2;
-            int minX = x, maxX = x, minY = y, maxY = y;
-            for (std::size_t head = 0; head < queue.size(); ++head) {
-                const cv::Point p = queue[head];
-                minX = std::min(minX, p.x);
-                maxX = std::max(maxX, p.x);
-                minY = std::min(minY, p.y);
-                maxY = std::max(maxY, p.y);
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        const int nx = p.x + dx, ny = p.y + dy;
-                        if ((dx == 0 && dy == 0) || nx < 0 || ny < 0
-                            || nx >= mask.cols || ny >= mask.rows) {
-                            continue;
-                        }
-                        auto& value = mask.at<unsigned char>(ny, nx);
-                        if (value == 1) {
-                            value = 2;
-                            queue.emplace_back(nx, ny);
-                        }
-                    }
-                }
-            }
-            bestCount = std::max(bestCount, queue.size());
-            components.push_back({cv::Rect(minX, minY, maxX - minX + 1, maxY - minY + 1), queue.size()});
+    cv::Mat labels, stats, centroids;
+    const int count = cv::connectedComponentsWithStats(mask, labels, stats, centroids,
+                                                       8, CV_32S, cv::CCL_GRANA);
+    int largestArea = 0;
+    for (int i = 1; i < count; ++i) {
+        largestArea = std::max(largestArea, stats.at<int>(i, cv::CC_STAT_AREA));
+    }
+
+    const double minimumArea = largestArea * minimumRelativeSize;
+    cv::Rect combined;
+    for (int i = 1; i < count; ++i) {
+        const int* component = stats.ptr<int>(i);
+        if (component[cv::CC_STAT_AREA] >= minimumArea) {
+            combined |= cv::Rect(component[cv::CC_STAT_LEFT], component[cv::CC_STAT_TOP],
+                                 component[cv::CC_STAT_WIDTH], component[cv::CC_STAT_HEIGHT]);
         }
     }
-    cv::Rect combined;
-    const double minimumCount = static_cast<double>(bestCount) * minimumRelativeSize;
-    for (const auto& component : components)
-        if (static_cast<double>(component.count) >= minimumCount)
-            combined = combined.empty() ? component.bounds : combined | component.bounds;
     return combined;
 }
 
@@ -68,6 +40,7 @@ inline cv::Rect frequencyBounds(
     const cv::Rect& manualRegion, double threshold, double minimumRelativeSize)
 {
     cv::Mat mask(manualRegion.height, manualRegion.width, CV_8UC1);
+    const double minimumSquaredAmplitude = 4.0 * threshold * threshold;
     for (int y = 0; y < manualRegion.height; ++y) {
         unsigned char* output = mask.ptr<unsigned char>(y);
         const Pixel* i0 = images[0].ptr<Pixel>(manualRegion.y + y) + manualRegion.x;
@@ -75,9 +48,9 @@ inline cv::Rect frequencyBounds(
         const Pixel* i2 = images[2].ptr<Pixel>(manualRegion.y + y) + manualRegion.x;
         const Pixel* i3 = images[3].ptr<Pixel>(manualRegion.y + y) + manualRegion.x;
         for (int x = 0; x < manualRegion.width; ++x) {
-            const float c = static_cast<float>(i0[x]) - static_cast<float>(i2[x]);
-            const float s = static_cast<float>(i3[x]) - static_cast<float>(i1[x]);
-            output[x] = 0.5F * std::hypot(c, s) >= threshold ? 1 : 0;
+            const double c = static_cast<int>(i0[x]) - static_cast<int>(i2[x]);
+            const double s = static_cast<int>(i3[x]) - static_cast<int>(i1[x]);
+            output[x] = c * c + s * s >= minimumSquaredAmplitude;
         }
     }
     cv::Rect bounds = retainedEightConnectedBounds(mask, minimumRelativeSize);

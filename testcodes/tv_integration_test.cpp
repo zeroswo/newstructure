@@ -88,6 +88,31 @@ int main(int argc, char** argv) {
         require(combined.directionCount == 2, "SWT + TV dual-direction output");
         require(cuda::run(context, regions, reinterpret_cast<const std::uint8_t*>(input.data()),
                           sizeof(float), options, &reconstruction, &runError), "SWT+TV reconstruction: " + runError);
+        // Exercise DTCWT through both diagnostic maps and the reconstruction API.
+        options.phaseEnhancement.waveletMethod=WaveletMethod::Dtcwt;
+        options.phaseEnhancement.enableTv=false;
+        options.phaseEnhancement.dtcwt.inputSource=SwtInputSource::RawComponents;
+        options.phaseEnhancement.dtcwt.strength=0;
+        const auto dtZero=compute(context,input,regions,options);
+        for(int side=0;side<2;++side)for(int d=0;d<2;++d)for(int f=0;f<3;++f)
+            require(dtZero.wrappedPhaseMaps[side][d][f]==baseline.wrappedPhaseMaps[side][d][f],"DTCWT TIFF exact bypass");
+        options.phaseEnhancement.dtcwt.strength=1.5;
+        const auto dt=compute(context,input,regions,options);bool dtChanged=false;
+        for(int side=0;side<2;++side)for(int d=0;d<2;++d)for(int f=0;f<3;++f) {
+            const auto& p=dt.wrappedPhaseMaps[side][d][f];
+            for(std::size_t i=0;i<p.size();++i) {
+                require(std::isfinite(p[i])&&p[i]>=0&&p[i]<twoPi,"DTCWT phase range");
+                double angle=std::atan2(dt.sineComponentMaps[side][d][f][i],dt.cosineComponentMaps[side][d][f][i]);
+                if(angle<0)angle+=twoPi;
+                require(std::abs(angle-p[i])<1e-6,"DTCWT diagnostic C/S mismatch");
+                dtChanged|=std::abs(p[i]-baseline.wrappedPhaseMaps[side][d][f][i])>1e-5;
+            }
+        }
+        require(dtChanged,"DTCWT TIFF did not run");
+        require(cuda::run(context,regions,reinterpret_cast<const std::uint8_t*>(input.data()),
+            sizeof(float),options,&reconstruction,&runError),"DTCWT reconstruction: "+runError);
+        options.phaseEnhancement.waveletMethod=WaveletMethod::Swt;
+        std::cout<<"PASS DTCWT imported-phase diagnostics, bypass, C/S and reconstruction\n";
         // Exercise every new module alone and two reordered combinations through TIFF APIs.
         options.phaseEnhancement.enableSwt = options.phaseEnhancement.enableTv = false;
         auto& enhancement = options.phaseEnhancement;
@@ -136,6 +161,10 @@ int main(int argc, char** argv) {
             require(cuda::computeProjectorCoordinateMaps(context, regions, raw.data(), bytes, options, &output, &error), error);
             require(output.wrappedPhaseMaps[0][0][0].size() == std::size_t(regions[0].width) * regions[0].height, "raw TV-only path");
             require(cuda::run(context, regions, raw.data(), bytes, options, &reconstruction, &runError), "raw TV-only reconstruction: " + runError);
+            options.phaseEnhancement.waveletMethod=WaveletMethod::Dtcwt;
+            require(cuda::computeProjectorCoordinateMaps(context,regions,raw.data(),bytes,options,&output,&error),error);
+            require(cuda::run(context,regions,raw.data(),bytes,options,&reconstruction,&runError),"raw DTCWT pipeline: "+runError);
+            options.phaseEnhancement.waveletMethod=WaveletMethod::Swt;
         }
         cuda::destroyContext(context); context = nullptr;
         const char* message = "PASS public CUDA API: TIFF bypass/TV/BM3D/WFF/all stages/reordered, unequal cameras, X/Y, 8/16-bit BMP all-stage diagnostics and reconstruction\n";

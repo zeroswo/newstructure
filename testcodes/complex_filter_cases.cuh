@@ -221,25 +221,29 @@ void testComplexFilters(cudaStream_t stream) {
     require(!validatePhaseEnhancement(o,&error),"duplicate order accepted");o=original;o.wff.fftSize=16;o.wff.sigmaX=10;
     require(!validatePhaseEnhancement(o,&error),"undersized WFF FFT accepted");
 }
-void testPipelinePermutations(cudaStream_t stream) {
+void testPipelinePermutations(cudaStream_t stream, bool useDtcwt = false) {
     const int width=9,height=7,pixels=width*height;std::vector<float2> input(3*pixels);
     for(int i=0;i<int(input.size());++i) {float a=float(.04*(i%width)+.16*std::sin(i*1.7));input[i]=make_float2(2*std::cos(a),2*std::sin(a));}
     PhaseEnhancementOptions o;o.enableSwt=o.enableTv=o.enableBm3d=o.enableWff=true;o.swtLevels=1;o.swtStrength=.4;o.tvIterations=20;
+    if(useDtcwt) { o.waveletMethod=WaveletMethod::Dtcwt; o.dtcwt.levels=3; }
     o.bm3d.blockSize=4;o.bm3d.searchWindow=9;o.bm3d.maxGroupSizeHard=4;o.bm3d.maxGroupSizeWiener=8;
     o.wff.sigmaX=o.wff.sigmaY=1;o.wff.truncate=2;o.wff.fftSize=16;o.wff.batchWindows=7;o.wff.windowStep=3;
     DeviceBuffer<float2> combined,reference;DeviceBuffer<float> phases;std::string error;
     require(combined.allocate(input.size(),&error)&&reference.allocate(input.size(),&error)&&phases.allocate(input.size(),&error),error);
-    SwtWorkspace swt;TvWorkspace tv;ComplexBm3dWorkspace bm;ComplexWffWorkspace wff;
+    SwtWorkspace swt;TvWorkspace tv;ComplexBm3dWorkspace bm;ComplexWffWorkspace wff;DtcwtWorkspace dtcwt;
     std::array<int,4> order{{0,1,2,3}};std::vector<float2> first;
     int different=0;
     do {
         for(int i=0;i<4;++i)o.order[i]=static_cast<PhaseEnhancementStage>(order[i]);
         cudaRequire(cudaMemcpyAsync(combined.data(),input.data(),input.size()*sizeof(float2),cudaMemcpyHostToDevice,stream));
         cudaRequire(cudaMemcpyAsync(reference.data(),input.data(),input.size()*sizeof(float2),cudaMemcpyHostToDevice,stream));
-        require(enhancePhaseComponents(combined.data(),phases.data(),width,height,o,swt,tv,bm,wff,stream,&error),error);
+        require(enhancePhaseComponents(combined.data(),phases.data(),width,height,o,swt,tv,bm,wff,stream,&error,&dtcwt),error);
         for(int stage:order) for(int f=0;f<3;++f) {
             auto* p=reference.data()+f*pixels;
-            if(stage==0) {require(swt.initialize(width,height,o.swtLevels,&error,0,o.swtWavelet),error);require(swt.filter(p,o,stream,&error),error);}
+            if(stage==0) {
+                if(useDtcwt) require(dtcwt.filter(p,width,height,o,stream,&error),error);
+                else {require(swt.initialize(width,height,o.swtLevels,&error,0,o.swtWavelet),error);require(swt.filter(p,o,stream,&error),error);}
+            }
             if(stage==1)require(tv.filter(p,width,height,o,stream,&error),error);
             if(stage==2)require(bm.filter(p,width,height,o,stream,&error),error);
             if(stage==3)require(wff.filter(p,width,height,o,stream,&error),error);
@@ -253,5 +257,5 @@ void testPipelinePermutations(cudaStream_t stream) {
         for(int i=0;i<int(a.size());++i) {double p=std::atan2(a[i].y,a[i].x);if(p<0)p+=2*kPhaseFilterPi;require(std::abs(p-recovered[i])<1e-6,"premature phase recovery");}
     } while(std::next_permutation(order.begin(),order.end()));
     require(different>0,"all pipeline permutations had identical output");
-    std::cout<<"PASS all 24 stage orders versus explicit GPU stages, final atan2, nonlinear order effect\n";
+    std::cout<<"PASS "<<(useDtcwt?"DTCWT":"SWT")<<" all 24 stage orders versus explicit GPU stages, final atan2, nonlinear order effect\n";
 }

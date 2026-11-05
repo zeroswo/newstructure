@@ -20,7 +20,9 @@ public:
     ~PointCloudViewer() override;
 
     void setStatusText(const QString& text);
-    void setPointCloud(std::vector<QVector3D> points);
+    struct PreparedCloud;
+    static std::shared_ptr<PreparedCloud> preparePointCloud(const std::vector<QVector3D>& points);
+    void setPointCloud(std::shared_ptr<PreparedCloud> points);
     void clearPointCloud(const QString& statusText = QString());
     void fitToView();
     QSize sizeHint() const override;

@@ -330,8 +330,7 @@ bool validateOptions(const ThreeFrequencyFourStepOptions& options,
         }
     }
 
-    if (options.projectorCoordinateBinSizePixels[0] <= 0.0
-        || options.projectorCoordinateBinSizePixels[1] <= 0.0
+    if (options.projectorCoordinateBinSizePixels <= 0.0
         || options.epipolarBinSize <= 0.0
         || options.projectorCoordinateSearchRadiusPixels[0] <= 0.0
         || options.projectorCoordinateSearchRadiusPixels[1] <= 0.0
@@ -350,8 +349,7 @@ bool validateOptions(const ThreeFrequencyFourStepOptions& options,
         || options.directions[0].minimumComponentRelativeSize > 1.0
         || options.directions[1].minimumComponentRelativeSize < 0.0
         || options.directions[1].minimumComponentRelativeSize > 1.0
-        || !std::isfinite(options.projectorCoordinateBinSizePixels[0])
-        || !std::isfinite(options.projectorCoordinateBinSizePixels[1])
+        || !std::isfinite(options.projectorCoordinateBinSizePixels)
         || !std::isfinite(options.epipolarBinSize)
         || !std::isfinite(options.projectorCoordinateSearchRadiusPixels[0])
         || !std::isfinite(options.projectorCoordinateSearchRadiusPixels[1])
@@ -372,15 +370,10 @@ bool validateOptions(const ThreeFrequencyFourStepOptions& options,
         return false;
     }
     if (options.subpixelMethod != SubpixelRefinementMethod::CentralDifference
-        && options.subpixelMethod != SubpixelRefinementMethod::WeightedPlane5x5
-        && options.subpixelMethod != SubpixelRefinementMethod::Quadratic5x5
-        && options.subpixelMethod != SubpixelRefinementMethod::EpipolarPlane1D
-        && options.subpixelMethod != SubpixelRefinementMethod::DisparityPlaneJoint) {
+        && options.subpixelMethod != SubpixelRefinementMethod::EpipolarPlane1D) {
         setError(errorMessage, "未知的亚像素细化方法。");
         return false;
     }
-    if (options.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint
-        && !validateDisparityPlaneOptions(options.disparityPlane, errorMessage)) return false;
     return validatePhaseEnhancement(options.phaseEnhancement, errorMessage);
 }
 
@@ -482,7 +475,7 @@ cuda_backend::MatchParameters makeCudaParameters(
     parameters.phaseEnhancement = options.phaseEnhancement;
     parameters.fringeOrientations = options.fringeOrientations;
     parameters.subpixelMethod = options.subpixelMethod;
-    parameters.disparityPlane = options.disparityPlane;
+    parameters.retainMatchDiagnostics = options.retainMatchDiagnostics;
     parameters.retainOrganizedPointMap = options.retainOrganizedPointMap;
     return parameters;
 }
@@ -512,9 +505,7 @@ struct ThreeFrequencyFourStepReconstructor::Impl
 
 std::size_t ThreeFrequencyFourStepResult::matchedCount() const
 {
-    return static_cast<std::size_t>(std::count_if(
-        rightIndexForLeft.begin(), rightIndexForLeft.end(),
-        [](std::int32_t index) { return index >= 0; }));
+    return coarseMatchedCount;
 }
 
 std::size_t ThreeFrequencyFourStepProjectorCoordinateMap::validCount() const
@@ -619,15 +610,8 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     result->rightIndexForLeft.clear();
     result->matchCost.clear();
     result->pointCloudCount = 0;
+    result->coarseMatchedCount = 0;
     result->subpixelRefinedCount = 0;
-    result->planeRefinedCount = 0;
-    result->quadraticRefinedCount = 0;
-    result->epipolarRefinedCount = 0;
-    result->jointRefinedCount = 0;
-    result->jointFallbackCount = 0;
-    result->jointSupportFailureCount = 0;
-    result->jointSolverFailureCount = 0;
-    result->jointAcceptanceFailureCount = 0;
 
     if (impl_ == nullptr || impl_->cudaContext == nullptr) {
         setError(errorMessage, "无法创建CUDA算法上下文。");
@@ -702,15 +686,8 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     result->rightIndexForLeft = std::move(cudaOutput.rightIndexForLeft);
     result->matchCost = std::move(cudaOutput.matchCost);
     result->pointCloudCount = cudaOutput.pointCloudCount;
+    result->coarseMatchedCount = cudaOutput.coarseMatchedCount;
     result->subpixelRefinedCount = cudaOutput.subpixelRefinedCount;
-    result->planeRefinedCount = cudaOutput.planeRefinedCount;
-    result->quadraticRefinedCount = cudaOutput.quadraticRefinedCount;
-    result->epipolarRefinedCount = cudaOutput.epipolarRefinedCount;
-    result->jointRefinedCount = cudaOutput.jointRefinedCount;
-    result->jointFallbackCount = cudaOutput.jointFallbackCount;
-    result->jointSupportFailureCount = cudaOutput.jointSupportFailureCount;
-    result->jointSolverFailureCount = cudaOutput.jointSolverFailureCount;
-    result->jointAcceptanceFailureCount = cudaOutput.jointAcceptanceFailureCount;
     return true;
 }
 

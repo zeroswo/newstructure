@@ -67,13 +67,13 @@ struct Configuration {
     double lostPointPenalty = 5.0;           // 丢失位置评分=max(原像素残差, 此倍数×基线P95, 基线P99, ε)
 
     // ---- 5. 硬约束：任一已开启约束不满足，就标记 constraint_failed ----
-    // 各开关改 false 只取消该项否决，统计仍写 CSV；默认 true 保留此前行为。
+    // 各开关改 false 只取消该项否决，统计仍写 CSV；当前仅点保留率硬约束开启。
     // 覆盖率门限取 (0,1]，放宽时降低门限；几何变化放宽时提高倍数；关闭请用各自开关。
     // 修改配置只影响下一次运行，不会自动改变已有 CSV 的排名。
     bool enablePointCoverageConstraint = true;
-    double minimumCoverage = 0.85;           // 同像素基线三维点保留比例 >=98%，reason: point coverage
+    double minimumCoverage = 0.85;           // 同像素基线三维点保留比例 >=85%，reason: point coverage
     bool enableBlockCoverageConstraint = false;
-    double minimumBlockCoverage = 0.8;      // 每个含基线点块保留 >=95%，reason: block coverage
+    double minimumBlockCoverage = 0.8;       // 启用时每个含基线点块保留 >=80%，reason: block coverage
     bool enableFitCoverageConstraint = false;
     double minimumFitCoverage = 0.98;        // 各窗口基线可评价中心仍可评价 >=98%，reason: fit coverage window N
     bool enableNormalDisplacementConstraint = false;

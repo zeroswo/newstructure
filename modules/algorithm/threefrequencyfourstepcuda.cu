@@ -1,9 +1,9 @@
 #include "threefrequencyfourstepcuda_p.h"
 
 #include <cub/cub.cuh>
+#include <cooperative_groups.h>
 #include <cuda_runtime.h>
 #include <cufft.h>
-#include "weightedquadraticfit.h"
 #include "rectifiedraymapping.h"
 
 #include <algorithm>
@@ -80,8 +80,8 @@ bool buildHeterodyneParameters(const MatchParameters& parameters,
         setError(errorMessage, "Invalid fringe direction.");
         return false;
     }
-    if (!std::isfinite(parameters.projectorCoordinateBinSizePixels[direction])
-        || parameters.projectorCoordinateBinSizePixels[direction] <= 0.0
+    if (!std::isfinite(parameters.projectorCoordinateBinSizePixels)
+        || parameters.projectorCoordinateBinSizePixels <= 0.0
         || !std::isfinite(parameters.epipolarBinSize)
         || parameters.epipolarBinSize <= 0.0
         || !std::isfinite(parameters.projectorCoordinateSearchRadiusPixels[direction])
@@ -98,9 +98,6 @@ bool buildHeterodyneParameters(const MatchParameters& parameters,
                  "Invalid projector-coordinate, epipolar, or heterodyne residual parameters.");
         return false;
     }
-
-    if (parameters.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint
-        && !validateDisparityPlaneOptions(parameters.disparityPlane, errorMessage)) return false;
 
     for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
         const int period = parameters.fringePeriods[direction][frequency];
@@ -389,8 +386,9 @@ bool enhanceImportedPhases(const float* input, float2* components, float* output
                           SwtWorkspace& workspace,
                           TvWorkspace& tvWorkspace,
                           ComplexBm3dWorkspace& bm3dWorkspace, ComplexWffWorkspace& wffWorkspace,
-                          cudaStream_t stream, std::string* errorMessage)
+                          cudaStream_t stream, std::string* errorMessage, DtcwtWorkspace* dtcwt = nullptr)
 {
+    options.dtcwt.inputSource = SwtInputSource::NormalizedComponents;
     options.swtInputSource = SwtInputSource::NormalizedComponents;
     options.tvInputSource = TvInputSource::NormalizedComponents;
     options.bm3d.inputSource = ComplexInputSource::NormalizedComponents;
@@ -400,10 +398,10 @@ bool enhanceImportedPhases(const float* input, float2* components, float* output
     wrappedPhaseComponentsKernel<<<(count + kThreadCount - 1) / kThreadCount,
         kThreadCount, 0, stream>>>(input, count, components);
     if (!checkCuda(cudaGetLastError(), "construct imported unit C/S", errorMessage)) return false;
-    if (count > 1 && (hasActiveSwt(options) || hasActiveTv(options) || hasActiveWff(options)
+    if (count > 1 && (hasActiveSwt(options) || hasActiveDtcwt(options) || hasActiveTv(options) || hasActiveWff(options)
         || (hasActiveBm3d(options) && width >= options.bm3d.blockSize && height >= options.bm3d.blockSize)))
         return enhancePhaseComponents(components, output, width, height, options,
-                                      workspace, tvWorkspace, bm3dWorkspace, wffWorkspace, stream, errorMessage);
+                                      workspace, tvWorkspace, bm3dWorkspace, wffWorkspace, stream, errorMessage, dtcwt);
     // Keep an exact bypass (including zero) instead of an atan2 round trip.
     return checkCuda(cudaMemcpyAsync(output, input, kFrequencyCount * count * sizeof(float),
         cudaMemcpyDeviceToDevice, stream), "copy unfiltered imported phases", errorMessage);
@@ -749,13 +747,11 @@ __device__ float bilinearImageValue(const float* values,
 }
 
 __global__ void countRightGridKernel(const float* firstCoordinateRight,
-                                     const float* secondCoordinateRight,
                                      const float* rectifiedYRightLut,
                                      const std::uint8_t* validMaskRight,
                                      std::size_t pixelCount,
                                      ImageRegion rightRegion,
                                      int lutWidth,
-                                     bool useDualPhase,
                                      GridParameters grid,
                                      std::uint32_t* cellCounts)
 {
@@ -765,9 +761,7 @@ __global__ void countRightGridKernel(const float* firstCoordinateRight,
         || !isfinite(firstCoordinateRight[pixel])) {
         return;
     }
-    const float secondCoordinate = secondMatchingCoordinate(
-        pixel, secondCoordinateRight, rectifiedYRightLut,
-        rightRegion, lutWidth, useDualPhase);
+    const float secondCoordinate = rectifiedYRightLut[coordinateLutIndex(pixel, rightRegion, lutWidth)];
     if (!isfinite(secondCoordinate)) {
         return;
     }
@@ -777,13 +771,11 @@ __global__ void countRightGridKernel(const float* firstCoordinateRight,
 }
 
 __global__ void scatterRightGridKernel(const float* firstCoordinateRight,
-                                       const float* secondCoordinateRight,
                                        const float* rectifiedYRightLut,
                                        const std::uint8_t* validMaskRight,
                                        std::size_t pixelCount,
                                        ImageRegion rightRegion,
                                        int lutWidth,
-                                       bool useDualPhase,
                                        GridParameters grid,
                                        std::uint32_t* cellCursors,
                                        std::uint32_t* orderedRightIndices)
@@ -794,9 +786,7 @@ __global__ void scatterRightGridKernel(const float* firstCoordinateRight,
         || !isfinite(firstCoordinateRight[pixel])) {
         return;
     }
-    const float secondCoordinate = secondMatchingCoordinate(
-        pixel, secondCoordinateRight, rectifiedYRightLut,
-        rightRegion, lutWidth, useDualPhase);
+    const float secondCoordinate = rectifiedYRightLut[coordinateLutIndex(pixel, rightRegion, lutWidth)];
     if (!isfinite(secondCoordinate)) {
         return;
     }
@@ -815,6 +805,15 @@ __global__ void writeFinalGridOffsetKernel(const std::uint32_t* cellCounts,
         cellOffsets[cellCount] = cellOffsets[cellCount - 1]
             + cellCounts[cellCount - 1];
     }
+}
+
+// Threads that reach the same successful path reserve one contiguous range per warp.
+__device__ std::uint32_t reserveCompactedIndices(std::uint32_t* count)
+{
+    const auto group = cooperative_groups::coalesced_threads();
+    std::uint32_t first = 0;
+    if (group.thread_rank() == 0) first = atomicAdd(count, group.size());
+    return group.shfl(first, 0) + group.thread_rank();
 }
 
 __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
@@ -836,8 +835,10 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
                                        int secondBinSearchRadius,
                                        double maximumFirstCoordinateError,
                                        double maximumSecondCoordinateError,
+                                       double maximumEpipolarError,
                                        std::int32_t* matchedRightIndex,
-                                       float* matchedCost)
+                                       float* matchedCost,
+                                       std::uint32_t* coarseMatchedCount)
 {
     const std::size_t leftPixel = static_cast<std::size_t>(blockIdx.x)
         * blockDim.x + threadIdx.x;
@@ -847,24 +848,23 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
     if (validMaskLeft[leftPixel] == 0
         || !isfinite(firstCoordinateLeft[leftPixel])) {
         matchedRightIndex[leftPixel] = -1;
-        matchedCost[leftPixel] = FLT_MAX;
+        if (matchedCost) matchedCost[leftPixel] = FLT_MAX;
         return;
     }
 
     const float leftFirstCoordinate = firstCoordinateLeft[leftPixel];
-    const float leftSecondCoordinate = secondMatchingCoordinate(
-        leftPixel, secondCoordinateLeft, rectifiedYLeftLut,
-        leftRegion, lutWidth, useDualPhase);
-    if (!isfinite(leftSecondCoordinate)) {
+    const float leftRectifiedY = rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)];
+    const float leftSecondCoordinate = useDualPhase ? secondCoordinateLeft[leftPixel] : leftRectifiedY;
+    if (!isfinite(leftRectifiedY) || !isfinite(leftSecondCoordinate)) {
         matchedRightIndex[leftPixel] = -1;
-        matchedCost[leftPixel] = FLT_MAX;
+        if (matchedCost) matchedCost[leftPixel] = FLT_MAX;
         return;
     }
     const int centerFirstBin = static_cast<int>(floor(
         (static_cast<double>(leftFirstCoordinate) - grid.firstMinimum)
         / grid.firstBinSize));
     const int centerSecondBin = static_cast<int>(floor(
-        (static_cast<double>(leftSecondCoordinate) - grid.secondMinimum)
+        (static_cast<double>(leftRectifiedY) - grid.secondMinimum)
         / grid.secondBinSize));
 
     double bestScoreSquared = DBL_MAX;
@@ -889,32 +889,21 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
             const std::uint32_t end = cellOffsets[key + 1];
             for (std::uint32_t position = begin; position < end; ++position) {
                 const std::uint32_t rightPixel = orderedRightIndices[position];
-                const float rightSecondCoordinate = secondMatchingCoordinate(
-                    rightPixel, secondCoordinateRight, rectifiedYRightLut,
-                    rightRegion, lutWidth, useDualPhase);
-                const double firstError = fabs(
-                    static_cast<double>(leftFirstCoordinate)
-                    - static_cast<double>(firstCoordinateRight[rightPixel]));
-                const double secondError = fabs(
-                    static_cast<double>(leftSecondCoordinate)
-                    - static_cast<double>(rightSecondCoordinate));
-                if (firstError > maximumFirstCoordinateError
-                    || secondError > maximumSecondCoordinateError) {
-                    continue;
-                }
+                const double firstError = fabs(static_cast<double>(leftFirstCoordinate)
+                                               - firstCoordinateRight[rightPixel]);
+                if (firstError > maximumFirstCoordinateError) continue;
+                const double normalizedFirstError = firstError / maximumFirstCoordinateError;
+                double scoreSquared = normalizedFirstError * normalizedFirstError;
+                if (scoreSquared > bestScoreSquared) continue;
 
-                const double normalizedFirstError
-                    = firstError / maximumFirstCoordinateError;
-                // 极线模式中，投影坐标和极线坐标只负责确定哈希邻域并执行连续
-                // 硬门限；通过门限后仅按投影坐标误差选择最佳候选。双相位模式
-                // 保持原有的投影X/Y归一化欧氏距离。
-                double scoreSquared = normalizedFirstError
-                    * normalizedFirstError;
+                const float rightRectifiedY = rectifiedYRightLut[coordinateLutIndex(rightPixel, rightRegion, lutWidth)];
+                if (fabs(static_cast<double>(leftRectifiedY) - rightRectifiedY) > maximumEpipolarError) continue;
                 if (useDualPhase) {
-                    const double normalizedSecondError
-                        = secondError / maximumSecondCoordinateError;
-                    scoreSquared += normalizedSecondError
-                        * normalizedSecondError;
+                    const double secondError = fabs(static_cast<double>(leftSecondCoordinate)
+                                                    - secondCoordinateRight[rightPixel]);
+                    if (secondError > maximumSecondCoordinateError) continue;
+                    const double normalizedSecondError = secondError / maximumSecondCoordinateError;
+                    scoreSquared += normalizedSecondError * normalizedSecondError;
                 }
                 if (scoreSquared < bestScoreSquared
                     || (scoreSquared == bestScoreSquared
@@ -928,15 +917,15 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
     }
 
     matchedRightIndex[leftPixel] = bestRightIndex;
-    matchedCost[leftPixel] = bestRightIndex < 0
-        ? FLT_MAX
-        : static_cast<float>(sqrt(bestScoreSquared));
+    if (bestRightIndex >= 0) reserveCompactedIndices(coarseMatchedCount);
+    if (matchedCost) {
+        matchedCost[leftPixel] = bestRightIndex < 0
+            ? FLT_MAX
+            : static_cast<float>(sqrt(bestScoreSquared));
+    }
 }
 
-#include "rightplanerefinement.cuh"
-#include "rightquadraticrefinement.cuh"
 #include "epipolarplanerefinement.cuh"
-#include "disparityplanerefinement.cuh"
 
 /**
  * 在整数右图候选附近对两个匹配坐标做一次Newton细化。极线模式使用
@@ -965,13 +954,10 @@ __global__ void refineMatchedRightCoordinateKernel(
     SubpixelRefinementMethod subpixelMethod,
     double maximumFirstCoordinateError,
     double maximumSecondCoordinateError,
+    double maximumEpipolarError,
     float* matchedCost,
     float* refinedRightRectifiedX,
-    std::uint32_t* subpixelRefinedCount,
-    std::uint32_t* planeRefinedCount,
-    std::uint32_t* quadraticRefinedCount,
-    std::uint32_t* epipolarRefinedCount,
-    std::uint8_t* epipolarAccepted)
+    std::uint32_t* subpixelRefinedCount)
 {
     const std::size_t leftPixel = static_cast<std::size_t>(blockIdx.x)
         * blockDim.x + threadIdx.x;
@@ -979,7 +965,6 @@ __global__ void refineMatchedRightCoordinateKernel(
         return;
     }
 
-    if (epipolarAccepted) epipolarAccepted[leftPixel] = 0;
     const std::int32_t rightPixelSigned = matchedRightIndex[leftPixel];
     if (rightPixelSigned < 0) {
         refinedRightRectifiedX[leftPixel] = nanf("");
@@ -1011,46 +996,12 @@ __global__ void refineMatchedRightCoordinateKernel(
                 rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)],
                 maximumFirstCoordinateError, maximumSecondCoordinateError, &refinedX, &refinedCost)) {
             refinedRightRectifiedX[leftPixel] = refinedX;
-            matchedCost[leftPixel] = refinedCost;
-            atomicAdd(subpixelRefinedCount, 1U);
-            atomicAdd(epipolarRefinedCount, 1U);
-            if (epipolarAccepted) epipolarAccepted[leftPixel] = 1;
+            if (matchedCost) matchedCost[leftPixel] = refinedCost;
+            reserveCompactedIndices(subpixelRefinedCount);
         }
         // This method's failures retain the integer candidate directly.
         return;
     }
-    if (subpixelMethod == SubpixelRefinementMethod::Quadratic5x5) {
-        float refinedX = 0.0F, refinedCost = 0.0F;
-        if (tryRightQuadraticRefinement(firstCoordinateRight, secondCoordinateRight,
-                rectifiedXRightLut, rectifiedYRightLut, validMaskRight,
-                rightRegion, lutWidth, lutHeight, centerX, centerY, useDualPhase,
-                firstCoordinateLeft[leftPixel], secondMatchingCoordinate(
-                    leftPixel, secondCoordinateLeft, rectifiedYLeftLut, leftRegion, lutWidth, useDualPhase),
-                maximumFirstCoordinateError, maximumSecondCoordinateError, &refinedX, &refinedCost)) {
-            refinedRightRectifiedX[leftPixel] = refinedX;
-            matchedCost[leftPixel] = refinedCost;
-            atomicAdd(subpixelRefinedCount, 1U);
-            atomicAdd(quadraticRefinedCount, 1U);
-            return;
-        }
-    }
-    if (subpixelMethod != SubpixelRefinementMethod::CentralDifference) {
-        float refinedX = 0.0F, refinedCost = 0.0F;
-        if (tryRightPlaneRefinement(firstCoordinateRight, secondCoordinateRight,
-                rectifiedXRightLut, rectifiedYRightLut, validMaskRight,
-                rightRegion, lutWidth, lutHeight, centerX, centerY, useDualPhase,
-                firstCoordinateLeft[leftPixel], secondMatchingCoordinate(
-                    leftPixel, secondCoordinateLeft, rectifiedYLeftLut, leftRegion, lutWidth, useDualPhase),
-                maximumFirstCoordinateError, maximumSecondCoordinateError, &refinedX, &refinedCost)) {
-            refinedRightRectifiedX[leftPixel] = refinedX;
-            matchedCost[leftPixel] = refinedCost;
-            atomicAdd(subpixelRefinedCount, 1U);
-            atomicAdd(planeRefinedCount, 1U);
-            return;
-        }
-        // Failed plane fits use the original central-difference refinement below.
-    }
-
     const std::size_t minusX = rightPixel - 1;
     const std::size_t plusX = rightPixel + 1;
     const std::size_t minusY = rightPixel
@@ -1151,6 +1102,13 @@ __global__ void refineMatchedRightCoordinateKernel(
         return;
     }
 
+    if (useDualPhase) {
+        const float refinedY = bilinearImageValue(rectifiedYRightLut, refinedOriginalX, refinedOriginalY,
+                                                  lutWidth, lutHeight);
+        const float leftY = rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)];
+        if (!isfinite(refinedY) || fabs(static_cast<double>(leftY) - refinedY) > maximumEpipolarError) return;
+    }
+
     const double refinedFirstError = fabs(leftFirst - refinedFirst);
     const double refinedSecondError = fabs(leftSecond - refinedSecond);
     if (refinedFirstError > maximumFirstCoordinateError
@@ -1177,11 +1135,11 @@ __global__ void refineMatchedRightCoordinateKernel(
     }
 
     refinedRightRectifiedX[leftPixel] = refinedRectifiedX;
-    matchedCost[leftPixel] = useDualPhase
+    if (matchedCost) matchedCost[leftPixel] = useDualPhase
         ? static_cast<float>(sqrt(refinedResidualSquared))
         : static_cast<float>(refinedFirstNormalized);
     // Count accepted solutions, including zero offsets, only after every guard passed.
-    atomicAdd(subpixelRefinedCount, 1U);
+    reserveCompactedIndices(subpixelRefinedCount);
 }
 
 /**
@@ -1250,7 +1208,7 @@ __global__ void triangulateMatchedPointsKernel(
         return;
     }
 
-    const std::uint32_t outputIndex = atomicAdd(compactPointCount, 1U);
+    const std::uint32_t outputIndex = reserveCompactedIndices(compactPointCount);
     compactPoints[outputIndex] = Point3D{
         static_cast<float>(pointX),
         static_cast<float>(pointY),
@@ -1608,6 +1566,7 @@ struct Context
     bool executionObjectsReady = false;
     // Reuse each camera's enhancement buffers across frequencies/directions/frames.
     std::array<SwtWorkspace, kCameraCount> swtWorkspaces;
+    std::array<DtcwtWorkspace, kCameraCount> dtcwtWorkspaces;
     std::array<TvWorkspace, kCameraCount> tvWorkspaces;
     std::array<ComplexBm3dWorkspace, kCameraCount> bm3dWorkspaces;
     std::array<ComplexWffWorkspace, kCameraCount> wffWorkspaces;
@@ -1922,15 +1881,8 @@ bool run(Context* context,
     output->rightIndexForLeft.clear();
     output->matchCost.clear();
     output->pointCloudCount = 0;
+    output->coarseMatchedCount = 0;
     output->subpixelRefinedCount = 0;
-    output->planeRefinedCount = 0;
-    output->quadraticRefinedCount = 0;
-    output->epipolarRefinedCount = 0;
-    output->jointRefinedCount = 0;
-    output->jointFallbackCount = 0;
-    output->jointSupportFailureCount = 0;
-    output->jointSolverFailureCount = 0;
-    output->jointAcceptanceFailureCount = 0;
     resetPointCloud(context);
 
     std::array<std::size_t, kCameraCount> pixelCounts{};
@@ -2068,10 +2020,10 @@ bool run(Context* context,
             if (hasPhaseEnhancement(parameters.phaseEnhancement)) {
                 if (!enhanceImportedPhases(left, componentsLeft, wrappedPhaseLeft,
                         regions[0].width, regions[0].height, parameters.phaseEnhancement,
-                        context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                        context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage, &context->dtcwtWorkspaces[0])
                     || !enhanceImportedPhases(right, componentsRight, wrappedPhaseRight,
                         regions[1].width, regions[1].height, parameters.phaseEnhancement,
-                        context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) return false;
+                        context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage, &context->dtcwtWorkspaces[1])) return false;
                 left = wrappedPhaseLeft;
                 right = wrappedPhaseRight;
             }
@@ -2127,10 +2079,10 @@ bool run(Context* context,
 
             if (!enhancePhaseComponents(componentsLeft, wrappedPhaseLeft, regions[0].width,
                     regions[0].height, parameters.phaseEnhancement,
-                    context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                    context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage, &context->dtcwtWorkspaces[0])
                 || !enhancePhaseComponents(componentsRight, wrappedPhaseRight, regions[1].width,
                     regions[1].height, parameters.phaseEnhancement,
-                    context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) {
+                    context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage, &context->dtcwtWorkspaces[1])) {
                 return false;
             }
 
@@ -2227,10 +2179,8 @@ bool run(Context* context,
 
 
     GridParameters grid{};
-    grid.firstBinSize = parameters.projectorCoordinateBinSizePixels[0];
-    grid.secondBinSize = parameters.useDualPhase
-        ? parameters.projectorCoordinateBinSizePixels[1]
-        : parameters.epipolarBinSize;
+    grid.firstBinSize = parameters.projectorCoordinateBinSizePixels;
+    grid.secondBinSize = parameters.epipolarBinSize;
     const double firstPadding
         = parameters.projectorCoordinateSearchRadiusPixels[0]
             + grid.firstBinSize;
@@ -2240,21 +2190,9 @@ bool run(Context* context,
         = static_cast<double>(heterodyneParameters[0].unambiguousCoordinateRange)
             + firstPadding;
 
-    double secondMaximum = 0.0;
-    if (parameters.useDualPhase) {
-        const double secondPadding
-            = parameters.projectorCoordinateSearchRadiusPixels[1]
-                + grid.secondBinSize;
-        grid.secondMinimum = std::floor(-secondPadding / grid.secondBinSize)
-            * grid.secondBinSize;
-        secondMaximum = static_cast<double>(
-            heterodyneParameters[1].unambiguousCoordinateRange) + secondPadding;
-    } else {
-        const double rightYMinimum = context->rectifiedYMinimum[1];
-        secondMaximum = context->rectifiedYMaximum[1];
-        grid.secondMinimum = std::floor(rightYMinimum / grid.secondBinSize)
-            * grid.secondBinSize;
-    }
+    const double secondMaximum = context->rectifiedYMaximum[1];
+    grid.secondMinimum = std::floor(context->rectifiedYMinimum[1] / grid.secondBinSize)
+        * grid.secondBinSize;
     grid.firstBinCount = static_cast<int>(std::floor(
         (firstMaximum - grid.firstMinimum) / grid.firstBinSize)) + 1;
     grid.secondBinCount = static_cast<int>(std::floor(
@@ -2278,8 +2216,7 @@ bool run(Context* context,
     DeviceBuffer<std::int32_t> matchedRightIndex;
     DeviceBuffer<float> matchedCost;
     DeviceBuffer<float> refinedRightRectifiedX;
-    DeviceBuffer<std::uint8_t> epipolarAccepted;
-    DeviceBuffer<std::uint32_t> subpixelRefinedCount;
+    DeviceBuffer<std::uint32_t> matchCounts;
     DeviceBuffer<std::uint32_t> compactPointCount;
     if (!cellCounts.allocate(cellCount, errorMessage)
         || !cellOffsets.allocate(static_cast<std::size_t>(cellCount) + 1,
@@ -2287,16 +2224,14 @@ bool run(Context* context,
         || !cellCursors.allocate(cellCount, errorMessage)
         || !orderedRightIndices.allocate(rightPixelCount, errorMessage)
         || !matchedRightIndex.allocate(leftPixelCount, errorMessage)
-        || !matchedCost.allocate(leftPixelCount, errorMessage)
+        || (parameters.retainMatchDiagnostics && !matchedCost.allocate(leftPixelCount, errorMessage))
         || !refinedRightRectifiedX.allocate(leftPixelCount, errorMessage)
-        || !subpixelRefinedCount.allocate(9, errorMessage)
+        || !matchCounts.allocate(2, errorMessage)
         || !context->rawPointCloud.allocate(leftPixelCount, errorMessage)
         || !compactPointCount.allocate(1, errorMessage)) {
         return false;
     }
 
-    const bool useJoint = parameters.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint;
-    if (useJoint && !epipolarAccepted.allocate(leftPixelCount, errorMessage)) return false;
 
     if (parameters.retainOrganizedPointMap && context->organizedPointMap.count() < leftPixelCount
         && !context->organizedPointMap.allocate(leftPixelCount, errorMessage)) return false;
@@ -2324,10 +2259,9 @@ bool run(Context* context,
     const int rightPixelBlockCount = static_cast<int>(
         (rightPixelCount + kThreadCount - 1) / kThreadCount);
     countRightGridKernel<<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
-        firstCoordinateRight, secondCoordinateRight,
-        rectifiedYRightLut, validMaskRight,
+        firstCoordinateRight, rectifiedYRightLut, validMaskRight,
         rightPixelCount, regions[1], context->coordinateLutWidth,
-        parameters.useDualPhase, grid, cellCounts.data());
+        grid, cellCounts.data());
     if (!checkCuda(cudaGetLastError(), "count right-image hash buckets", errorMessage)) {
         return false;
     }
@@ -2357,13 +2291,11 @@ bool run(Context* context,
 
     scatterRightGridKernel<<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
         firstCoordinateRight,
-        secondCoordinateRight,
         rectifiedYRightLut,
         validMaskRight,
         rightPixelCount,
         regions[1],
         context->coordinateLutWidth,
-        parameters.useDualPhase,
         grid,
         cellCursors.data(),
         orderedRightIndices.data());
@@ -2373,17 +2305,19 @@ bool run(Context* context,
 
     const int firstBinSearchRadius = static_cast<int>(std::ceil(
         parameters.projectorCoordinateSearchRadiusPixels[0]
-        / parameters.projectorCoordinateBinSizePixels[0]));
+        / grid.firstBinSize));
     const double secondSearchRadius = parameters.useDualPhase
         ? parameters.projectorCoordinateSearchRadiusPixels[1]
         : parameters.epipolarSearchRadiusPixels;
-    const double secondBinSize = parameters.useDualPhase
-        ? parameters.projectorCoordinateBinSizePixels[1]
-        : parameters.epipolarBinSize;
     const int secondBinSearchRadius = static_cast<int>(std::ceil(
-        secondSearchRadius / secondBinSize));
+        parameters.epipolarSearchRadiusPixels / grid.secondBinSize));
     const int leftPixelBlockCount = static_cast<int>(
         (leftPixelCount + kThreadCount - 1) / kThreadCount);
+    if (!checkCuda(cudaMemsetAsync(matchCounts.data(), 0, 2 * sizeof(std::uint32_t), context->stream),
+                   "clear GPU match counts", errorMessage)) {
+        return false;
+    }
+
     matchLeftToRightKernel<<<leftPixelBlockCount, kThreadCount, 0, context->stream>>>(
         firstCoordinateLeft,
         firstCoordinateRight,
@@ -2404,18 +2338,15 @@ bool run(Context* context,
         secondBinSearchRadius,
         parameters.projectorCoordinateSearchRadiusPixels[0],
         secondSearchRadius,
+        parameters.epipolarSearchRadiusPixels,
         matchedRightIndex.data(),
-        matchedCost.data());
+        matchedCost.data(),
+        matchCounts.data());
     if (!checkCuda(cudaGetLastError(), "launch left-to-right matching kernel",
                    errorMessage)) {
         return false;
     }
 
-    if (!checkCuda(cudaMemsetAsync(subpixelRefinedCount.data(), 0,
-                                   9 * sizeof(std::uint32_t), context->stream),
-                   "clear subpixel refinement count", errorMessage)) {
-        return false;
-    }
     refineMatchedRightCoordinateKernel<<<leftPixelBlockCount, kThreadCount, 0,
                                           context->stream>>>(
         firstCoordinateLeft,
@@ -2433,32 +2364,17 @@ bool run(Context* context,
         context->coordinateLutWidth,
         context->coordinateLutHeight,
         parameters.useDualPhase,
-        useJoint ? SubpixelRefinementMethod::EpipolarPlane1D : parameters.subpixelMethod,
+        parameters.subpixelMethod,
         parameters.projectorCoordinateSearchRadiusPixels[0],
         secondSearchRadius,
+        parameters.epipolarSearchRadiusPixels,
         matchedCost.data(),
         refinedRightRectifiedX.data(),
-        subpixelRefinedCount.data(),
-        subpixelRefinedCount.data() + 1,
-        subpixelRefinedCount.data() + 2,
-        subpixelRefinedCount.data() + 3,
-        useJoint ? epipolarAccepted.data() : nullptr);
+        matchCounts.data() + 1);
     if (!checkCuda(cudaGetLastError(),
                    "launch local Jacobian subpixel refinement kernel",
                    errorMessage)) {
         return false;
-    }
-
-    if (useJoint) {
-        refineDisparityPlaneKernel<<<leftPixelBlockCount, kThreadCount, 0, context->stream>>>(
-            firstCoordinateLeft, firstCoordinateRight, secondCoordinateLeft, secondCoordinateRight,
-            rectifiedXLeftLut, rectifiedYLeftLut, rectifiedXRightLut, rectifiedYRightLut,
-            validMaskLeft, validMaskRight, matchedRightIndex.data(), epipolarAccepted.data(),
-            leftPixelCount, regions[0], regions[1], context->coordinateLutWidth,
-            parameters.useDualPhase, parameters.disparityPlane, parameters.epipolarSearchRadiusPixels,
-            parameters.projectorCoordinateSearchRadiusPixels[0], secondSearchRadius,
-            refinedRightRectifiedX.data(), matchedCost.data(), subpixelRefinedCount.data());
-        if (!checkCuda(cudaGetLastError(), "launch joint disparity-plane refinement", errorMessage)) return false;
     }
 
     if (!checkCuda(cudaMemsetAsync(compactPointCount.data(), 0,
@@ -2484,28 +2400,24 @@ bool run(Context* context,
         return false;
     }
 
-    output->rightIndexForLeft.resize(leftPixelCount);
-    output->matchCost.resize(leftPixelCount);
+    if (parameters.retainMatchDiagnostics) {
+        output->rightIndexForLeft.resize(leftPixelCount);
+        output->matchCost.resize(leftPixelCount);
+        if (!checkCuda(cudaMemcpyAsync(output->rightIndexForLeft.data(), matchedRightIndex.data(),
+                                       leftPixelCount * sizeof(std::int32_t), cudaMemcpyDeviceToHost, context->stream),
+                       "download stereo match indices", errorMessage)
+            || !checkCuda(cudaMemcpyAsync(output->matchCost.data(), matchedCost.data(),
+                                          leftPixelCount * sizeof(float), cudaMemcpyDeviceToHost, context->stream),
+                          "download stereo match costs", errorMessage)) {
+            return false;
+        }
+    }
+
     std::uint32_t hostPointCount = 0;
-    std::uint32_t hostSubpixelCounts[9]{};
-    if (!checkCuda(cudaMemcpyAsync(output->rightIndexForLeft.data(),
-                                   matchedRightIndex.data(),
-                                    leftPixelCount * sizeof(std::int32_t),
-                                    cudaMemcpyDeviceToHost,
-                                    context->stream),
-                   "download stereo match indices", errorMessage)
-        || !checkCuda(cudaMemcpyAsync(output->matchCost.data(),
-                                      matchedCost.data(),
-                                      leftPixelCount * sizeof(float),
-                                      cudaMemcpyDeviceToHost,
-                                      context->stream),
-                       "download stereo match costs", errorMessage)
-        || !checkCuda(cudaMemcpyAsync(hostSubpixelCounts,
-                                      subpixelRefinedCount.data(),
-                                      sizeof(hostSubpixelCounts),
-                                      cudaMemcpyDeviceToHost,
-                                      context->stream),
-                      "download subpixel refinement count", errorMessage)
+    std::uint32_t hostMatchCounts[2]{};
+    if (!checkCuda(cudaMemcpyAsync(hostMatchCounts, matchCounts.data(), sizeof(hostMatchCounts),
+                                   cudaMemcpyDeviceToHost, context->stream),
+                   "download GPU match counts", errorMessage)
         || !checkCuda(cudaMemcpyAsync(&hostPointCount,
                                       compactPointCount.data(),
                                       sizeof(hostPointCount),
@@ -2534,15 +2446,8 @@ bool run(Context* context,
     context->pointCloudReady = true;
     context->filteredPointCloudActive = false;
     output->pointCloudCount = hostPointCount;
-    output->subpixelRefinedCount = hostSubpixelCounts[0];
-    output->planeRefinedCount = hostSubpixelCounts[1];
-    output->quadraticRefinedCount = hostSubpixelCounts[2];
-    output->epipolarRefinedCount = hostSubpixelCounts[3];
-    output->jointRefinedCount = hostSubpixelCounts[4];
-    output->jointFallbackCount = hostSubpixelCounts[5];
-    output->jointSupportFailureCount = hostSubpixelCounts[6];
-    output->jointSolverFailureCount = hostSubpixelCounts[7];
-    output->jointAcceptanceFailureCount = hostSubpixelCounts[8];
+    output->coarseMatchedCount = hostMatchCounts[0];
+    output->subpixelRefinedCount = hostMatchCounts[1];
     return true;
 }
 
@@ -2911,20 +2816,20 @@ bool computeProjectorCoordinateMaps(
                 + static_cast<std::size_t>(direction) * kFrequencyCount * totalPixelCount;
             if (!enhanceImportedPhases(reinterpret_cast<const float*>(deviceImages.data() + leftOffset),
                     components, leftPhases, regions[0].width, regions[0].height,
-                    parameters.phaseEnhancement, context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                    parameters.phaseEnhancement, context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage, &context->dtcwtWorkspaces[0])
                 || !enhanceImportedPhases(reinterpret_cast<const float*>(deviceImages.data() + rightOffset),
                     components + kFrequencyCount * leftPixelCount, rightPhases, regions[1].width, regions[1].height,
-                    parameters.phaseEnhancement, context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) return false;
+                    parameters.phaseEnhancement, context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage, &context->dtcwtWorkspaces[1])) return false;
         } else {
             float2* components = phaseComponents.data()
                 + static_cast<std::size_t>(direction) * kFrequencyCount * totalPixelCount;
             if (!enhancePhaseComponents(components, leftPhases, regions[0].width, regions[0].height,
                     parameters.phaseEnhancement,
-                    context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage)
+                    context->swtWorkspaces[0], context->tvWorkspaces[0], context->bm3dWorkspaces[0], context->wffWorkspaces[0], context->stream, errorMessage, &context->dtcwtWorkspaces[0])
                 || !enhancePhaseComponents(components + kFrequencyCount * leftPixelCount,
                     rightPhases, regions[1].width, regions[1].height,
                     parameters.phaseEnhancement,
-                    context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage)) return false;
+                    context->swtWorkspaces[1], context->tvWorkspaces[1], context->bm3dWorkspaces[1], context->wffWorkspaces[1], context->stream, errorMessage, &context->dtcwtWorkspaces[1])) return false;
         }
         launchSolveProjectorCoordinate(leftBlockCount, context->stream, leftPhases,
             leftPixelCount, requirePreviouslyValid, validMaskLeft,

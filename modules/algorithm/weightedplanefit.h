@@ -4,8 +4,8 @@
 #include <cmath>
 
 enum class SubpixelRefinementMethod {
-    CentralDifference = 0, WeightedPlane5x5 = 1, Quadratic5x5 = 2, EpipolarPlane1D = 3,
-    DisparityPlaneJoint = 4
+    CentralDifference = 0,
+    EpipolarPlane1D = 3
 };
 
 #ifdef __CUDACC__

@@ -1,6 +1,8 @@
 #ifndef OFFLINEPAGE_H
 #define OFFLINEPAGE_H
 
+#include "backgroundtask.h"
+
 #include <opencv2/core/mat.hpp>
 #include <QImage>
 #include <QRect>
@@ -12,10 +14,14 @@
 #include <vector>
 
 class PhaseEnhancementEditor;
-class DisparityPlaneEditor;
 class ImageView;
 class PointCloudViewer;
 class ThreeFrequencyFourStepReconstructor;
+enum class SubpixelRefinementMethod;
+struct ThreeFrequencyFourStepResult;
+struct ThreeFrequencyFourStepRorOptions;
+struct ThreeFrequencyFourStepRorStatistics;
+struct ThreeFrequencyFourStepPoint;
 class QCheckBox;
 class QBoxLayout;
 class QComboBox;
@@ -40,7 +46,6 @@ public:
 
 private:
     friend struct TiffPhaseUiTest;
-    friend struct DisparityPlaneUiTest;
     bool phaseInputMode() const;
     void switchInputMode();
     void buildUi();
@@ -58,7 +63,11 @@ private:
     void filterPointCloud();
     void showPointCloud();
     void exportPointCloud();
-    bool ensurePointCloudOnCpu(const QString& operationName);
+    void requestPointCloud(const QString& exportPath);
+    void finishReconstruction(const ThreeFrequencyFourStepResult& result, bool succeeded,
+                              const QString& message, qint64 elapsed, SubpixelRefinementMethod method, bool dual);
+    void finishPointCloudFilter(const ThreeFrequencyFourStepRorStatistics& statistics, bool succeeded,
+                               const QString& message, qint64 elapsed, const ThreeFrequencyFourStepRorOptions& options);
     int logicalPreviewIndex() const;
     void populateImageList();
     void setPreviewIndex(int index);
@@ -105,7 +114,6 @@ private:
     QPushButton* reconstructButton_ = nullptr;
     QComboBox* parameterModeCombo_ = nullptr;
     QComboBox* subpixelMethodCombo_ = nullptr;
-    DisparityPlaneEditor* disparityPlaneEditor_ = nullptr;
     QStackedWidget* parameterStack_ = nullptr;
     QDoubleSpinBox* rorHorizontalRadiusSpinBox_ = nullptr;
     QDoubleSpinBox* rorVerticalRadiusSpinBox_ = nullptr;
@@ -138,21 +146,15 @@ private:
     std::array<QString, 24> rightImageFileNames_;
     QRect leftRoi_;
     QRect rightRoi_;
-    struct PcdPoint
-    {
-        float x;
-        float y;
-        float z;
-    };
-    std::vector<PcdPoint> pointCloudForExport_;
+    std::shared_ptr<const std::vector<ThreeFrequencyFourStepPoint>> pointCloudForExport_;
+    std::size_t rawPointCount_ = 0;
+    std::size_t currentPointCount_ = 0;
     std::unique_ptr<ThreeFrequencyFourStepReconstructor> reconstructor_;
     int loadedImageCount_ = 0;
     bool imagesLoaded_ = false;
     bool coordinateLutAvailable_ = false;
     bool reconstructionRunning_ = false;
-    bool pointCloudAvailable_ = false;
-    bool pointCloudFiltered_ = false;
-    bool pointCloudHostCacheValid_ = false;
+    BackgroundTask backgroundTask_;
 };
 
 #endif // OFFLINEPAGE_H

@@ -1,7 +1,6 @@
 #include "offlinepage.h"
 #include "phaseinputio.h"
 #include "phaseenhancementeditor.h"
-#include "disparityplaneeditor.h"
 
 #include "imageview.h"
 #include "pointcloudviewer.h"
@@ -11,13 +10,11 @@
 #include "threefrequencyfourstepreconstructor.h"
 
 #include <QAbstractItemView>
-#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDir>
 #include <QDoubleSpinBox>
-#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -227,7 +224,10 @@ OfflinePage::OfflinePage(QWidget* parent)
 }
 
 // unique_ptr指向的是前置声明类型，因此析构函数必须放在包含完整算法头文件的.cpp中。
-OfflinePage::~OfflinePage() = default;
+OfflinePage::~OfflinePage()
+{
+    backgroundTask_.stop();
+}
 
 void OfflinePage::buildUi()
 {
@@ -484,39 +484,22 @@ QWidget* OfflinePage::createParameterPanel(QWidget* parent)
     projectorCoordinateSearchRadiusSpinBoxes_[1]->setToolTip(
         QStringLiteral("左右像素解算出的投影仪纵坐标允许的最大差值"));
 
-    auto* secondCoordinateEditor = new QWidget(matchingParameters);
-    auto* secondCoordinateLayout = new QHBoxLayout(secondCoordinateEditor);
-    secondCoordinateLayout->setContentsMargins(0, 0, 0, 0);
-    secondCoordinateLayout->addWidget(epipolarSearchRadiusSpinBox_);
-    secondCoordinateLayout->addWidget(
-        projectorCoordinateSearchRadiusSpinBoxes_[1]);
-    secondCoordinateSearchRadiusLabel_ = new QLabel(
-        QStringLiteral("极线纵坐标"), matchingParameters);
-    searchParameters->addRow(QStringLiteral("投影横坐标"),
-                             projectorCoordinateSearchRadiusSpinBoxes_[0]);
-    searchParameters->addRow(secondCoordinateSearchRadiusLabel_,
-                             secondCoordinateEditor);
+    searchParameters->addRow(QStringLiteral("投影横坐标"), projectorCoordinateSearchRadiusSpinBoxes_[0]);
+    searchParameters->addRow(QStringLiteral("极线纵坐标"), epipolarSearchRadiusSpinBox_);
+    secondCoordinateSearchRadiusLabel_ = new QLabel(QStringLiteral("投影纵坐标"), matchingParameters);
+    searchParameters->addRow(secondCoordinateSearchRadiusLabel_, projectorCoordinateSearchRadiusSpinBoxes_[1]);
     subpixelMethodCombo_ = new QComboBox(matchingParameters);
     subpixelMethodCombo_->setObjectName(QStringLiteral("subpixelRefinementMethod"));
     subpixelMethodCombo_->addItem(QStringLiteral("一阶雅可比"),
         static_cast<int>(SubpixelRefinementMethod::CentralDifference));
-    subpixelMethodCombo_->addItem(QStringLiteral("一阶最小二乘"),
-        static_cast<int>(SubpixelRefinementMethod::WeightedPlane5x5));
-    subpixelMethodCombo_->addItem(QStringLiteral("二阶最小二乘"),
-        static_cast<int>(SubpixelRefinementMethod::Quadratic5x5));
     subpixelMethodCombo_->addItem(QStringLiteral("一阶最小二乘+极线约束"),
         static_cast<int>(SubpixelRefinementMethod::EpipolarPlane1D));
-    subpixelMethodCombo_->addItem(QStringLiteral("邻域视差平面联合匹配"),
-        static_cast<int>(SubpixelRefinementMethod::DisparityPlaneJoint));
     subpixelMethodCombo_->setToolTip(QStringLiteral(
-        "只拟合右侧投影坐标图，左侧目标值保持原样；5×5使用空间高斯权重σ=1 px，"
-        "一阶至少9个、二阶至少15个有效邻点；二阶失败退回一阶，再退回中心差分。"
-        "沿极线方法在GPU中固定校正Y、迭代校正X，失败直接保留整数匹配。"
-        "邻域联合方法用多个左右观测优化中心视差及两个斜率，可选插值与Huber。"));
+        "一阶雅可比用中心差分和一次局部线性求解。"
+        "一阶极线方法拟合右图局部相位平面，固定矫正 Y 迭代求 X。"
+        "细化失败时保留整数匹配。"));
     searchParameters->addRow(QStringLiteral("亚像素匹配方法"), subpixelMethodCombo_);
     parameterLayout->addLayout(searchParameters);
-    disparityPlaneEditor_ = new DisparityPlaneEditor(matchingParameters);
-    parameterLayout->addWidget(disparityPlaneEditor_);
     parameterLayout->addStretch();
     parameterStack_->addWidget(matchingParameters);
 
@@ -567,7 +550,7 @@ QWidget* OfflinePage::createParameterPanel(QWidget* parent)
     auto* enhancementParameters = new QGroupBox(QStringLiteral("图像增强"), parameterStack_);
     auto* enhancementLayout = new QVBoxLayout(enhancementParameters);
     // Shared pre-unwrapping stages and absolute-phase Gaussian/5x5 fit methods.
-    phaseEnhancementEditor_ = new PhaseEnhancementEditor(enhancementParameters);
+    phaseEnhancementEditor_ = new PhaseEnhancementEditor(enhancementParameters, PhaseEnhancementEditor::Mode::SwtOnly);
     enhancementLayout->addWidget(phaseEnhancementEditor_);
     enhancementLayout->addStretch();
     parameterStack_->addWidget(enhancementParameters);
@@ -781,7 +764,7 @@ void OfflinePage::connectUi()
             this, &OfflinePage::buildCoordinateLut);
     connect(matchingModeButton_, &QPushButton::toggled,
             this, [this](bool) {
-                if (pointCloudAvailable_) {
+                if (rawPointCount_ > 0) {
                     invalidatePointCloud(QStringLiteral("匹配方式已改变，请重新执行重建"));
                 }
                 updateMatchingModeUi();
@@ -846,7 +829,7 @@ void OfflinePage::connectUi()
     connect(parameterModeCombo_, qOverload<int>(&QComboBox::currentIndexChanged),
             parameterStack_, &QStackedWidget::setCurrentIndex);
     const auto invalidatePointCloudForParameterChange = [this]() {
-        if (!pointCloudAvailable_) {
+        if (rawPointCount_ == 0) {
             return;
         }
         invalidatePointCloud(QStringLiteral("解算参数已改变，请重新执行重建"));
@@ -873,7 +856,6 @@ void OfflinePage::connectUi()
                 updateAvailableActions();
                 invalidatePointCloudForParameterChange();
             });
-    disparityPlaneEditor_->onChanged(invalidatePointCloudForParameterChange);
     connect(epipolarSearchRadiusSpinBox_, qOverload<double>(&QDoubleSpinBox::valueChanged),
             this, [invalidatePointCloudForParameterChange](double) {
                 invalidatePointCloudForParameterChange();
@@ -987,44 +969,40 @@ void OfflinePage::buildCoordinateLut()
                   .arg(imageSize.width())
                   .arg(imageSize.height()));
 
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QElapsedTimer timer;
-    timer.start();
-    std::string errorMessage;
-    const bool succeeded = reconstructor_->buildCoordinateLut(
-        cv::Size(leftSize.width(), leftSize.height()),
-        cv::Size(rightSize.width(), rightSize.height()),
-        calibrationPath.constData(),
-        &errorMessage);
-    const qint64 elapsedMilliseconds = timer.elapsed();
-    QApplication::restoreOverrideCursor();
-    reconstructionRunning_ = false;
-    coordinateLutAvailable_ = succeeded
-        && reconstructor_->hasCoordinateLut(
-            cv::Size(leftSize.width(), leftSize.height()), cv::Size(rightSize.width(), rightSize.height()));
-
-    if (!coordinateLutAvailable_) {
-        coordinateLutStatusLabel_->setText(QStringLiteral("建立失败，请重试"));
-        buildCoordinateLutButton_->setText(QStringLiteral("建立坐标 LUT"));
-        updateAvailableActions();
-        const QString message = QString::fromUtf8(errorMessage.c_str());
-        summaryLabel_->setText(QStringLiteral("状态：坐标 LUT 建立失败。%1").arg(message));
-        appendLog(QStringLiteral("坐标 LUT 建立失败：%1").arg(message));
-        QMessageBox::warning(this, QStringLiteral("坐标 LUT 建立失败"), message);
-        return;
-    }
-
-    coordinateLutStatusLabel_->setText(
-        QStringLiteral("已建立（左右相机，%1 × %2）")
-            .arg(imageSize.width())
-            .arg(imageSize.height()));
-    buildCoordinateLutButton_->setText(QStringLiteral("重新建立坐标 LUT"));
-    summaryLabel_->setText(
-        QStringLiteral("状态：左右相机坐标 LUT 已建立，耗时 %1 ms，可以执行重建。")
-            .arg(elapsedMilliseconds));
-    appendLog(QStringLiteral("坐标 LUT 建立完成：左右相机整图映射已保存在 GPU，耗时 %1 ms。")
-                  .arg(elapsedMilliseconds));
     updateAvailableActions();
+    backgroundTask_.start<bool>(this,
+        [backend = reconstructor_.get(), leftSize, rightSize, calibrationPath](bool& built, QString& error) {
+            std::string detail;
+            built = backend->buildCoordinateLut(
+                cv::Size(leftSize.width(), leftSize.height()),
+                cv::Size(rightSize.width(), rightSize.height()), calibrationPath.constData(), &detail);
+            error = QString::fromUtf8(detail.c_str());
+        },
+        [this, imageSize](bool built, const QString& message, qint64 elapsedMilliseconds) {
+            reconstructionRunning_ = false;
+            coordinateLutAvailable_ = built && message.isEmpty();
+            if (!coordinateLutAvailable_) {
+                coordinateLutStatusLabel_->setText(QStringLiteral("建立失败，请重试"));
+                buildCoordinateLutButton_->setText(QStringLiteral("建立坐标 LUT"));
+                updateAvailableActions();
+                summaryLabel_->setText(QStringLiteral("状态：坐标 LUT 建立失败。%1").arg(message));
+                appendLog(QStringLiteral("坐标 LUT 建立失败：%1").arg(message));
+                QMessageBox::warning(this, QStringLiteral("坐标 LUT 建立失败"), message);
+                return;
+            }
+
+            coordinateLutStatusLabel_->setText(
+                QStringLiteral("已建立（左右相机，%1 × %2）")
+                    .arg(imageSize.width())
+                    .arg(imageSize.height()));
+            buildCoordinateLutButton_->setText(QStringLiteral("重新建立坐标 LUT"));
+            summaryLabel_->setText(
+                QStringLiteral("状态：左右相机坐标 LUT 已建立，耗时 %1 ms，可以执行重建。")
+                    .arg(elapsedMilliseconds));
+            appendLog(QStringLiteral("坐标 LUT 建立完成：左右相机整图映射已保存在 GPU，耗时 %1 ms。")
+                          .arg(elapsedMilliseconds));
+            updateAvailableActions();
+        });
 }
 
 void OfflinePage::runReconstruction()
@@ -1040,20 +1018,9 @@ void OfflinePage::runReconstruction()
     selectRoiButton_->setChecked(false);
 
     ThreeFrequencyFourStepImages algorithmImages;
-    const int directionCount = dualPhaseMode() ? 2 : 1;
-    if (!phaseInputMode()) for (int direction = 0; direction < directionCount; ++direction) {
-        for (int frequency = 0; frequency < 3; ++frequency) {
-            for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
-                const int imageIndex = threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * kImageCountPerDirection
-                    + frequency * kPhaseStepCount + phaseStep;
-                algorithmImages.left[direction][frequency][phaseStep]
-                    = copyToOpenCvGrayscale(leftImages_[imageIndex]);
-                algorithmImages.right[direction][frequency][phaseStep]
-                    = copyToOpenCvGrayscale(rightImages_[imageIndex]);
-            }
-        }
-    }
-    if (phaseInputMode()) phase_input::fill(algorithmImages, leftPhases_, rightPhases_, loadedImageCount_, dualPhaseMode());
+    const bool wrapped = phaseInputMode();
+    const bool dual = dualPhaseMode();
+    if (wrapped) phase_input::fill(algorithmImages, leftPhases_, rightPhases_, loadedImageCount_, dual);
     if (manualRoiCheckBox_->isChecked() && leftRoi_.isValid()) {
         algorithmImages.leftRoi = cv::Rect(
             leftRoi_.x(), leftRoi_.y(), leftRoi_.width(), leftRoi_.height());
@@ -1066,15 +1033,13 @@ void OfflinePage::runReconstruction()
     const std::array<int, 3> yPeriods = fringePeriods(1);
 
     reconstructionRunning_ = true;
-    pointCloudAvailable_ = false;
-    pointCloudFiltered_ = false;
-    pointCloudHostCacheValid_ = false;
-    pointCloudForExport_.clear();
+    rawPointCount_ = currentPointCount_ = 0;
+    pointCloudForExport_.reset();
     pointCloudViewer_->clearPointCloud(
         QStringLiteral("CUDA 正在计算匹配与点云……"));
     updateAvailableActions();
     summaryLabel_->setText(dualPhaseMode()
-        ? QStringLiteral("状态：CUDA 正在解算横竖双相位，并用相位—相位哈希网格完成匹配和点云……")
+        ? QStringLiteral("状态：CUDA 正在解算横竖双相位，并用极线网格与双相位代价完成匹配和点云……")
         : QStringLiteral("状态：CUDA 正在解算投影相位，并用相位—极线哈希网格完成匹配和点云……"));
     const QString xPeriodText = QStringLiteral("%1/%2/%3")
         .arg(xPeriods[0]).arg(xPeriods[1]).arg(xPeriods[2]);
@@ -1092,10 +1057,11 @@ void OfflinePage::runReconstruction()
             .arg(xPeriodText, yPeriodText, dualPhaseMode() ? QStringLiteral("双相位") : QStringLiteral("极线+相位"))
         : dualPhaseMode()
         ? QStringLiteral(
-              "开始双相位重建：X周期 %1，Y周期 %2；X/Y搜索半径 %3/%4 px；X/Y调制度阈值 %5/%6；X/Y外差残差 %7/%8。")
+              "开始双相位重建：X周期 %1，Y周期 %2；X/Y搜索半径 %3/%4 px；极线半径 %5 px；X/Y调制度阈值 %6/%7；X/Y外差残差 %8/%9。")
               .arg(xPeriodText, yPeriodText)
               .arg(projectorCoordinateSearchRadiusSpinBoxes_[0]->value(), 0, 'f', 3)
               .arg(projectorCoordinateSearchRadiusSpinBoxes_[1]->value(), 0, 'f', 3)
+              .arg(epipolarSearchRadiusSpinBox_->value(), 0, 'f', 3)
               .arg(modulationThresholdSpinBoxes_[0]->value(), 0, 'f', 2)
               .arg(modulationThresholdSpinBoxes_[1]->value(), 0, 'f', 2)
               .arg(residualDescription(0), residualDescription(1))
@@ -1106,17 +1072,10 @@ void OfflinePage::runReconstruction()
               .arg(epipolarSearchRadiusSpinBox_->value(), 0, 'f', 3)
               .arg(modulationThresholdSpinBoxes_[0]->value(), 0, 'f', 2)
               .arg(residualDescription(0)));
-    appendLog(phaseInputMode() ? QStringLiteral("导入TIFF包裹相位：单位圆C/S → 按界面顺序增强 → 三频展开（%1）；保留原图ROI偏移。跳过四步求相位和调制度ROI。").arg(phaseEnhancementEditor_->description())
+    appendLog(phaseInputMode() ? QStringLiteral("导入TIFF包裹相位：单位圆C/S → 可选SWT → 三频展开（%1）；保留原图ROI偏移。跳过四步求相位和调制度ROI。").arg(phaseEnhancementEditor_->description())
         : QStringLiteral("相位增强：%1").arg(phaseEnhancementEditor_->description()));
     appendLog(QStringLiteral("亚像素匹配方法：%1").arg(subpixelMethodCombo_->currentText()));
 
-    // 当前版本同步执行。等待光标能明确告诉使用者程序正在计算；恢复光标后再统一
-    // 刷新按钮状态，避免运行期间重复点击导致两次任务同时占用显存。
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QElapsedTimer timer;
-    timer.start();
-
-    ThreeFrequencyFourStepResult result;
     ThreeFrequencyFourStepOptions options;
     options.matchingMode = dualPhaseMode()
         ? ThreeFrequencyFourStepMatchingMode::DualPhase
@@ -1140,27 +1099,49 @@ void OfflinePage::runReconstruction()
             = projectorCoordinateSearchRadiusSpinBoxes_[direction]->value();
     }
     options.phaseEnhancement = phaseEnhancementEditor_->options();
+    options.retainMatchDiagnostics = false;
     options.subpixelMethod = static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt());
-    options.disparityPlane = disparityPlaneEditor_->options();
-    if (options.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint)
-        appendLog(QStringLiteral("邻域联合匹配：%1").arg(disparityPlaneEditor_->description()));
     appendLog(QStringLiteral("ROI选择：手动ROI %1；调制度ROI %2；连通域最小相对点数 %3%。先手动ROI，再对保留连通域生成共同矩形，框内不逐点调制度判死。")
         .arg(manualRoiCheckBox_->isChecked() ? QStringLiteral("开启") : QStringLiteral("关闭"),
              (!phaseInputMode() && modulationRegionCheckBox_->isChecked()) ? QStringLiteral("开启") : QStringLiteral("关闭"))
         .arg(componentRelativeSizeSpinBox_->value(), 0, 'f', 1));
-    std::string errorMessage;
-    const bool succeeded = reconstructor_->reconstruct(
-        algorithmImages,
-        options,
-        &result,
-        &errorMessage);
+    struct Work {
+        ThreeFrequencyFourStepResult result;
+        bool succeeded = false;
+    };
+    backgroundTask_.start<Work>(this,
+        [backend = reconstructor_.get(), algorithmImages = std::move(algorithmImages),
+         left = leftImages_, right = rightImages_, wrapped, dual, options]
+        (Work& work, QString& error) mutable {
+            if (!wrapped) {
+                for (int direction = 0; direction < (dual ? 2 : 1); ++direction) {
+                    const int group = threeFrequencyFourStepInputGroup(direction, dual);
+                    for (int frequency = 0; frequency < 3; ++frequency) {
+                        for (int step = 0; step < kPhaseStepCount; ++step) {
+                            const int i = group * kImageCountPerDirection + frequency * kPhaseStepCount + step;
+                            algorithmImages.left[direction][frequency][step] = copyToOpenCvGrayscale(left[i]);
+                            algorithmImages.right[direction][frequency][step] = copyToOpenCvGrayscale(right[i]);
+                        }
+                    }
+                }
+            }
+            std::string detail;
+            work.succeeded = backend->reconstruct(algorithmImages, options, &work.result, &detail);
+            error = QString::fromUtf8(detail.c_str());
+        },
+        [this, method = options.subpixelMethod, dual](Work work, const QString& message, qint64 elapsedMilliseconds) {
+            reconstructionRunning_ = false;
+            finishReconstruction(work.result, work.succeeded && message.isEmpty(), message,
+                                 elapsedMilliseconds, method, dual);
+        });
+}
 
-    QApplication::restoreOverrideCursor();
-    reconstructionRunning_ = false;
+void OfflinePage::finishReconstruction(const ThreeFrequencyFourStepResult& result, bool succeeded,
+                                       const QString& message, qint64 elapsedMilliseconds,
+                                       SubpixelRefinementMethod method, bool dual)
+{
     updateAvailableActions();
-
     if (!succeeded) {
-        const QString message = QString::fromUtf8(errorMessage.c_str());
         summaryLabel_->setText(QStringLiteral("状态：重建失败。%1").arg(message));
         pointCloudViewer_->setStatusText(
             QStringLiteral("尚未生成匹配结果\n请检查日志中的错误说明"));
@@ -1169,12 +1150,11 @@ void OfflinePage::runReconstruction()
         return;
     }
 
-    const qint64 elapsedMilliseconds = timer.elapsed();
     appendLog(QStringLiteral("实际计算矩形：L=(%1,%2,%3,%4)，R=(%5,%6,%7,%8)，坐标以原图为准。")
         .arg(result.leftOriginX).arg(result.leftOriginY).arg(result.width).arg(result.height)
         .arg(result.rightOriginX).arg(result.rightOriginY).arg(result.rightWidth).arg(result.rightHeight));
     const qulonglong totalPixels = static_cast<qulonglong>(
-        result.rightIndexForLeft.size());
+        static_cast<std::size_t>(result.width) * result.height);
     const qulonglong matchedPixels = static_cast<qulonglong>(result.matchedCount());
     const qulonglong reconstructedPoints = static_cast<qulonglong>(
         result.pointCloudCount);
@@ -1190,33 +1170,11 @@ void OfflinePage::runReconstruction()
             .arg(100.0 * static_cast<double>(refinedPixels)
                  / static_cast<double>(matchedPixels), 0, 'f', 2)
             .arg(matchedPixels - refinedPixels);
-    if (matchedPixels > 0 && options.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint) {
-        subpixelSummary += QStringLiteral("；邻域联合成功 %1，联合失败 %2（支撑不足%4 / 求解失败%5 / 验收失败%6；其中沿极线回退成功%3）")
-            .arg(static_cast<qulonglong>(result.jointRefinedCount))
-            .arg(static_cast<qulonglong>(result.jointFallbackCount))
-            .arg(static_cast<qulonglong>(result.epipolarRefinedCount))
-            .arg(static_cast<qulonglong>(result.jointSupportFailureCount))
-            .arg(static_cast<qulonglong>(result.jointSolverFailureCount))
-            .arg(static_cast<qulonglong>(result.jointAcceptanceFailureCount));
-    } else if (matchedPixels > 0 && options.subpixelMethod == SubpixelRefinementMethod::EpipolarPlane1D) {
-        subpixelSummary += QStringLiteral("；沿极线迭代成功 %1，失败直接保留整数匹配")
-            .arg(static_cast<qulonglong>(result.epipolarRefinedCount));
-    } else if (matchedPixels > 0 && options.subpixelMethod != SubpixelRefinementMethod::CentralDifference) {
-        const qulonglong planePixels = static_cast<qulonglong>(result.planeRefinedCount);
-        const qulonglong quadraticPixels = static_cast<qulonglong>(result.quadraticRefinedCount);
-        if (options.subpixelMethod == SubpixelRefinementMethod::Quadratic5x5)
-            subpixelSummary += QStringLiteral("；二阶成功 %1（%2%）")
-                .arg(quadraticPixels)
-                .arg(100.0 * static_cast<double>(quadraticPixels) / static_cast<double>(matchedPixels), 0, 'f', 2);
-        subpixelSummary += QStringLiteral("；其中平面拟合成功 %1（%2%），退回中心差分后成功 %3")
-            .arg(planePixels)
-            .arg(100.0 * static_cast<double>(planePixels) / static_cast<double>(matchedPixels), 0, 'f', 2)
-            .arg(refinedPixels - planePixels - quadraticPixels);
+    if (matchedPixels > 0 && method == SubpixelRefinementMethod::EpipolarPlane1D) {
+        subpixelSummary += QStringLiteral("；沿极线迭代失败的点保留整数匹配");
     }
 
-    pointCloudAvailable_ = reconstructor_->hasPointCloud();
-    pointCloudFiltered_ = false;
-    pointCloudHostCacheValid_ = false;
+    rawPointCount_ = currentPointCount_ = result.pointCloudCount;
     pointCloudViewer_->setStatusText(
         QStringLiteral("GPU 点云已生成，共 %1 个点\n可先执行 ROR 过滤，或直接点击“显示点云”")
             .arg(reconstructedPoints));
@@ -1230,8 +1188,8 @@ void OfflinePage::runReconstruction()
             .arg(reconstructedPoints)
             .arg(elapsedMilliseconds)
             .arg(subpixelSummary));
-    const QString matchingRule = dualPhaseMode()
-        ? QStringLiteral("投影 X/Y 粗匹配和所选亚像素方法")
+    const QString matchingRule = dual
+        ? QStringLiteral("矫正极线约束下的投影 X/Y 粗匹配和所选亚像素方法")
         : QStringLiteral("投影 X 最小误差、投影/极线双硬门限和所选亚像素方法");
     appendLog(
         QStringLiteral("重建完成：GPU 已按%1完成像素匹配和三角化；"
@@ -1248,7 +1206,7 @@ void OfflinePage::runReconstruction()
 
 void OfflinePage::filterPointCloud()
 {
-    if (!pointCloudAvailable_ || reconstructionRunning_
+    if (rawPointCount_ == 0 || reconstructionRunning_
         || reconstructor_ == nullptr) {
         return;
     }
@@ -1262,27 +1220,36 @@ void OfflinePage::filterPointCloud()
 
     reconstructionRunning_ = true;
     updateAvailableActions();
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QElapsedTimer timer;
-    timer.start();
-    ThreeFrequencyFourStepRorStatistics statistics;
-    std::string errorMessage;
-    const bool succeeded = reconstructor_->filterPointCloud(
-        options, &statistics, &errorMessage);
-    const qint64 elapsedMilliseconds = timer.elapsed();
-    QApplication::restoreOverrideCursor();
-    reconstructionRunning_ = false;
+    struct Work {
+        ThreeFrequencyFourStepRorStatistics statistics;
+        bool succeeded = false;
+    };
+    backgroundTask_.start<Work>(this,
+        [backend = reconstructor_.get(), options](Work& work, QString& error) {
+            std::string detail;
+            work.succeeded = backend->filterPointCloud(options, &work.statistics, &detail);
+            error = QString::fromUtf8(detail.c_str());
+        },
+        [this, options](Work work, const QString& message, qint64 elapsedMilliseconds) {
+            reconstructionRunning_ = false;
+            finishPointCloudFilter(work.statistics, work.succeeded && message.isEmpty(), message,
+                                   elapsedMilliseconds, options);
+        });
+}
 
+void OfflinePage::finishPointCloudFilter(const ThreeFrequencyFourStepRorStatistics& statistics,
+                                         bool succeeded, const QString& message,
+                                         qint64 elapsedMilliseconds,
+                                         const ThreeFrequencyFourStepRorOptions& options)
+{
+    currentPointCount_ = succeeded ? statistics.outputPointCount : rawPointCount_;
     if (!succeeded) {
         // 后端在过滤失败时回退到仍然保留的GPU原始点云；同步丢弃旧过滤结果的
         // CPU缓存和显示，避免界面继续把上一次过滤结果误认为当前活动点云。
-        pointCloudFiltered_ = false;
-        pointCloudHostCacheValid_ = false;
-        pointCloudForExport_.clear();
+        pointCloudForExport_.reset();
         pointCloudViewer_->clearPointCloud(
             QStringLiteral("ROR 过滤失败，当前已回退到GPU原始点云"));
         updateAvailableActions();
-        const QString message = QString::fromUtf8(errorMessage.c_str());
         summaryLabel_->setText(QStringLiteral("状态：点云 ROR 过滤失败。%1")
                                    .arg(message));
         appendLog(QStringLiteral("点云 ROR 过滤失败：%1").arg(message));
@@ -1290,9 +1257,7 @@ void OfflinePage::filterPointCloud()
         return;
     }
 
-    pointCloudFiltered_ = true;
-    pointCloudHostCacheValid_ = false;
-    pointCloudForExport_.clear();
+    pointCloudForExport_.reset();
     pointCloudViewer_->clearPointCloud(
         QStringLiteral("GPU ROR 过滤完成：%1 → %2 个点\n点击“显示点云”下载并打开窗口")
             .arg(static_cast<qulonglong>(statistics.inputPointCount))
@@ -1315,71 +1280,14 @@ void OfflinePage::filterPointCloud()
     updateAvailableActions();
 }
 
-bool OfflinePage::ensurePointCloudOnCpu(const QString& operationName)
-{
-    if (!pointCloudAvailable_ || reconstructor_ == nullptr) {
-        return false;
-    }
-    if (pointCloudHostCacheValid_) {
-        return true;
-    }
-
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QElapsedTimer timer;
-    timer.start();
-    std::vector<ThreeFrequencyFourStepPoint> downloadedPoints;
-    std::string errorMessage;
-    const bool succeeded = reconstructor_->downloadPointCloud(
-        &downloadedPoints, &errorMessage);
-    const qint64 elapsedMilliseconds = timer.elapsed();
-    QApplication::restoreOverrideCursor();
-    if (!succeeded) {
-        const QString message = QString::fromUtf8(errorMessage.c_str());
-        appendLog(QStringLiteral("%1失败：%2").arg(operationName, message));
-        QMessageBox::warning(this, operationName + QStringLiteral("失败"), message);
-        return false;
-    }
-
-    pointCloudForExport_.clear();
-    pointCloudForExport_.reserve(downloadedPoints.size());
-    for (const ThreeFrequencyFourStepPoint& point : downloadedPoints) {
-        pointCloudForExport_.push_back({point.x, point.y, point.z});
-    }
-    pointCloudHostCacheValid_ = true;
-    appendLog(QStringLiteral("%1：从GPU下载 %2 个XYZ点，耗时 %3 ms。")
-                  .arg(operationName)
-                  .arg(static_cast<qulonglong>(pointCloudForExport_.size()))
-                  .arg(elapsedMilliseconds));
-    return true;
-}
-
 void OfflinePage::showPointCloud()
 {
-    if (!pointCloudAvailable_ || reconstructionRunning_
-        || reconstructor_ == nullptr || reconstructor_->pointCloudCount() == 0
-        || !ensurePointCloudOnCpu(QStringLiteral("显示点云"))) {
-        return;
-    }
-
-    std::vector<QVector3D> displayPoints;
-    displayPoints.reserve(pointCloudForExport_.size());
-    for (const PcdPoint& point : pointCloudForExport_) {
-        displayPoints.emplace_back(point.x, point.y, point.z);
-    }
-    pointCloudViewer_->setPointCloud(std::move(displayPoints));
-    appendLog(pointCloudFiltered_
-        ? QStringLiteral("已显示GPU ROR过滤后的点云。")
-        : QStringLiteral("已显示GPU原始重建点云。"));
+    if (currentPointCount_ > 0 && !reconstructionRunning_) requestPointCloud({});
 }
 
 void OfflinePage::exportPointCloud()
 {
-    if (!pointCloudAvailable_ || reconstructionRunning_
-        || reconstructor_ == nullptr || reconstructor_->pointCloudCount() == 0
-        || !ensurePointCloudOnCpu(QStringLiteral("导出点云"))
-        || pointCloudForExport_.empty()) {
-        return;
-    }
+    if (currentPointCount_ == 0 || reconstructionRunning_) return;
 
     const QString outputDirectory = dataDirectoryEdit_->text().isEmpty()
         ? QDir::homePath()
@@ -1399,10 +1307,17 @@ void OfflinePage::exportPointCloud()
         outputPath += QStringLiteral(".pcd");
     }
 
-    static_assert(sizeof(PcdPoint) == 3 * sizeof(float),
+    requestPointCloud(outputPath);
+}
+
+namespace {
+
+QString writePcd(const QString& path, const std::vector<ThreeFrequencyFourStepPoint>& points)
+{
+    static_assert(sizeof(ThreeFrequencyFourStepPoint) == 3 * sizeof(float),
                   "Binary PCD points must contain exactly three floats.");
     const QByteArray pointCount = QByteArray::number(
-        static_cast<qulonglong>(pointCloudForExport_.size()));
+        static_cast<qulonglong>(points.size()));
     QByteArray header;
     header.reserve(256);
     header += "# .PCD v0.7 - Point Cloud Data file format\n";
@@ -1417,148 +1332,178 @@ void OfflinePage::exportPointCloud()
     header += "POINTS " + pointCount + '\n';
     header += "DATA binary\n";
 
-    QSaveFile outputFile(outputPath);
+    QSaveFile outputFile(path);
     if (!outputFile.open(QIODevice::WriteOnly)) {
-        const QString message = QStringLiteral("无法创建 PCD 文件：%1")
-                                    .arg(outputFile.errorString());
-        appendLog(QStringLiteral("PCD 导出失败：%1").arg(message));
-        QMessageBox::warning(this, QStringLiteral("PCD 导出失败"), message);
-        return;
+        return QStringLiteral("无法创建 PCD 文件：%1").arg(outputFile.errorString());
     }
 
     bool writeSucceeded = outputFile.write(header) == header.size();
     constexpr std::size_t kChunkPointCount = 1024 * 1024;
     for (std::size_t offset = 0;
-         writeSucceeded && offset < pointCloudForExport_.size();
+         writeSucceeded && offset < points.size();
          offset += kChunkPointCount) {
         const std::size_t pointsInChunk = std::min(
-            kChunkPointCount, pointCloudForExport_.size() - offset);
+            kChunkPointCount, points.size() - offset);
         const qint64 bytesInChunk = static_cast<qint64>(
-            pointsInChunk * sizeof(PcdPoint));
+            pointsInChunk * sizeof(ThreeFrequencyFourStepPoint));
         const char* chunkData = reinterpret_cast<const char*>(
-            pointCloudForExport_.data() + offset);
+            points.data() + offset);
         writeSucceeded = outputFile.write(chunkData, bytesInChunk) == bytesInChunk;
     }
 
     if (!writeSucceeded) {
-        const QString message = QStringLiteral("写入 PCD 文件失败：%1")
-                                    .arg(outputFile.errorString());
         outputFile.cancelWriting();
-        appendLog(QStringLiteral("PCD 导出失败：%1").arg(message));
-        QMessageBox::warning(this, QStringLiteral("PCD 导出失败"), message);
-        return;
+        return QStringLiteral("写入 PCD 文件失败：%1").arg(outputFile.errorString());
     }
     if (!outputFile.commit()) {
-        const QString message = QStringLiteral("提交 PCD 文件失败：%1")
-                                    .arg(outputFile.errorString());
-        appendLog(QStringLiteral("PCD 导出失败：%1").arg(message));
-        QMessageBox::warning(this, QStringLiteral("PCD 导出失败"), message);
-        return;
+        return QStringLiteral("提交 PCD 文件失败：%1").arg(outputFile.errorString());
     }
+    return {};
+}
 
-    const QString nativePath = QDir::toNativeSeparators(outputPath);
-    appendLog(QStringLiteral("PCD 导出完成：%1 个点，文件 %2")
-                  .arg(static_cast<qulonglong>(pointCloudForExport_.size()))
-                  .arg(nativePath));
-    summaryLabel_->setText(QStringLiteral("状态：PCD 点云文件已保存到 %1").arg(nativePath));
-    QMessageBox::information(
-        this,
-        QStringLiteral("PCD 导出完成"),
-        QStringLiteral("已保存 %1 个 XYZ 点：\n%2")
-            .arg(static_cast<qulonglong>(pointCloudForExport_.size()))
-            .arg(nativePath));
+} // namespace
+
+void OfflinePage::requestPointCloud(const QString& exportPath)
+{
+    const bool showing = exportPath.isEmpty();
+    const QString action = showing ? QStringLiteral("显示点云") : QStringLiteral("导出点云");
+    reconstructionRunning_ = true;
+    summaryLabel_->setText(QStringLiteral("状态：正在准备%1……").arg(action));
+    updateAvailableActions();
+    struct Work {
+        std::shared_ptr<const std::vector<ThreeFrequencyFourStepPoint>> points;
+        std::shared_ptr<PointCloudViewer::PreparedCloud> display;
+    };
+    backgroundTask_.start<Work>(this,
+        [backend = reconstructor_.get(), cached = pointCloudForExport_, exportPath, showing]
+        (Work& work, QString& error) {
+            work.points = cached;
+            if (!work.points) {
+                auto points = std::make_shared<std::vector<ThreeFrequencyFourStepPoint>>();
+                std::string detail;
+                if (!backend->downloadPointCloud(points.get(), &detail)) {
+                    error = QString::fromUtf8(detail.c_str());
+                    return;
+                }
+                work.points = std::move(points);
+            }
+            if (showing) {
+                std::vector<QVector3D> points;
+                points.reserve(work.points->size());
+                for (const auto& point : *work.points) points.emplace_back(point.x, point.y, point.z);
+                work.display = PointCloudViewer::preparePointCloud(points);
+            } else {
+                error = writePcd(exportPath, *work.points);
+            }
+        },
+        [this, action, showing, exportPath](Work work, const QString& error, qint64 elapsed) {
+            reconstructionRunning_ = false;
+            if (work.points) pointCloudForExport_ = std::move(work.points);
+            updateAvailableActions();
+            if (!error.isEmpty()) {
+                summaryLabel_->setText(QStringLiteral("状态：%1失败。%2").arg(action, error));
+                appendLog(QStringLiteral("%1失败：%2").arg(action, error));
+                QMessageBox::warning(this, action + QStringLiteral("失败"), error);
+                return;
+            }
+            if (showing) pointCloudViewer_->setPointCloud(std::move(work.display));
+            const QString message = QStringLiteral("%1完成，共 %2 个点，准备耗时 %3 ms。")
+                .arg(action).arg(static_cast<qulonglong>(pointCloudForExport_->size())).arg(elapsed);
+            summaryLabel_->setText(QStringLiteral("状态：%1").arg(message));
+            appendLog(showing ? message : message + QDir::toNativeSeparators(exportPath));
+        });
 }
 
 bool OfflinePage::loadDataDirectory(const QString& rootPath)
 {
-    const QDir rootDirectory(rootPath);
-    const QString leftPath = findSideDirectory(rootDirectory, QStringLiteral("L"));
-    const QString rightPath = findSideDirectory(rootDirectory, QStringLiteral("R"));
-
-    if (leftPath.isEmpty() || rightPath.isEmpty()) {
-        const QString message = QStringLiteral("所选目录必须同时包含 L 和 R 子文件夹。未改变已加载的数据。");
-        appendLog(QStringLiteral("读取失败：") + message);
-        QMessageBox::warning(this, QStringLiteral("无法读取图像"), message);
-        return false;
-    }
-
-    std::array<QImage, kMaximumImageCount> leftImages;
-    std::array<QImage, kMaximumImageCount> rightImages;
-    std::array<QString, kMaximumImageCount> leftFileNames;
-    std::array<QString, kMaximumImageCount> rightFileNames;
-    int loadedLeftImageCount = 0;
-    int loadedRightImageCount = 0;
-    int ignoredLeftImageCount = 0;
-    int ignoredRightImageCount = 0;
-    std::array<cv::Mat, 6> leftPhases, rightPhases;
-    phase_input::Regions leftRegions, rightRegions;
-    QString errorMessage;
-    if (phaseInputMode()) {
-        if (!phase_input::readCamera(leftPath, QStringLiteral("左相机L"), &leftPhases, &leftImages, &leftFileNames, &loadedLeftImageCount, &ignoredLeftImageCount, &errorMessage, &leftRegions)
-            || !phase_input::readCamera(rightPath, QStringLiteral("右相机R"), &rightPhases, &rightImages, &rightFileNames, &loadedRightImageCount, &ignoredRightImageCount, &errorMessage, &rightRegions)
-            || loadedLeftImageCount != loadedRightImageCount) {
-            if (errorMessage.isEmpty()) errorMessage = QStringLiteral("左右TIFF必须都有3张或都有6张，避免方向对应错误。");
-            appendLog(QStringLiteral("读取失败：") + errorMessage);
-            QMessageBox::warning(this, QStringLiteral("无法读取相位"), errorMessage);
-            return false;
-        }
-    } else if (!readCameraImages(leftPath, QStringLiteral("左相机 L"),
-                          &leftImages, &leftFileNames,
-                          &loadedLeftImageCount,
-                          &ignoredLeftImageCount, &errorMessage)
-        || !readCameraImages(rightPath, QStringLiteral("右相机 R"),
-                             &rightImages, &rightFileNames,
-                             &loadedRightImageCount,
-                             &ignoredRightImageCount, &errorMessage)) {
-        appendLog(QStringLiteral("读取失败：") + errorMessage);
-        QMessageBox::warning(this, QStringLiteral("无法读取图像"), errorMessage);
-        return false;
-    }
-
-
-
-    leftPhaseRegions_ = leftRegions; rightPhaseRegions_ = rightRegions;
-    leftPhases_ = std::move(leftPhases);
-    rightPhases_ = std::move(rightPhases);
-    leftImages_ = std::move(leftImages);
-    rightImages_ = std::move(rightImages);
-    leftImageFileNames_ = std::move(leftFileNames);
-    rightImageFileNames_ = std::move(rightFileNames);
-    loadedImageCount_ = std::min(loadedLeftImageCount, loadedRightImageCount);
-    leftRoi_ = QRect();
-    rightRoi_ = QRect();
+    if (reconstructionRunning_) return false;
     selectRoiButton_->setChecked(false);
-    imageView_->clearSelectedImageRoi();
-    imagesLoaded_ = true;
-    invalidateCoordinateLut();
-    pointCloudAvailable_ = false;
-    pointCloudFiltered_ = false;
-    pointCloudHostCacheValid_ = false;
-    pointCloudForExport_.clear();
-    pointCloudViewer_->clearPointCloud(
-        QStringLiteral("图像数据已改变，请执行重建"));
-    dataDirectoryEdit_->setText(QDir::toNativeSeparators(rootDirectory.absolutePath()));
-    populateImageList();
+    reconstructionRunning_ = true;
     updateAvailableActions();
-    setPreviewIndex(0);
+    summaryLabel_->setText(QStringLiteral("状态：正在读取左右相机图像……"));
+    struct Dataset {
+        std::array<QImage, kMaximumImageCount> leftImages, rightImages;
+        std::array<QString, kMaximumImageCount> leftFileNames, rightFileNames;
+        std::array<cv::Mat, 6> leftPhases, rightPhases;
+        phase_input::Regions leftRegions{}, rightRegions{};
+        int loadedLeftImageCount = 0, loadedRightImageCount = 0;
+        int ignoredLeftImageCount = 0, ignoredRightImageCount = 0;
+    };
+    backgroundTask_.start<Dataset>(this,
+        [rootPath, wrapped = phaseInputMode()](Dataset& data, QString& error) {
+            const QDir rootDirectory(rootPath);
+            const QString leftPath = findSideDirectory(rootDirectory, QStringLiteral("L"));
+            const QString rightPath = findSideDirectory(rootDirectory, QStringLiteral("R"));
+            if (leftPath.isEmpty() || rightPath.isEmpty()) {
+                error = QStringLiteral("所选目录必须同时包含 L 和 R 子文件夹。");
+                return;
+            }
+            if (wrapped) {
+                if (phase_input::readCamera(leftPath, QStringLiteral("左相机 L"), &data.leftPhases, &data.leftImages,
+                                            &data.leftFileNames, &data.loadedLeftImageCount, &data.ignoredLeftImageCount,
+                                            &error, &data.leftRegions)
+                    && phase_input::readCamera(rightPath, QStringLiteral("右相机 R"), &data.rightPhases, &data.rightImages,
+                                               &data.rightFileNames, &data.loadedRightImageCount, &data.ignoredRightImageCount,
+                                               &error, &data.rightRegions)
+                    && data.loadedLeftImageCount != data.loadedRightImageCount) {
+                    error = QStringLiteral("左右TIFF必须都有3张或都有6张，避免方向对应错误。");
+                }
+            } else if (readCameraImages(leftPath, QStringLiteral("左相机 L"), &data.leftImages, &data.leftFileNames,
+                                        &data.loadedLeftImageCount, &data.ignoredLeftImageCount, &error)) {
+                readCameraImages(rightPath, QStringLiteral("右相机 R"), &data.rightImages, &data.rightFileNames,
+                                 &data.loadedRightImageCount, &data.ignoredRightImageCount, &error);
+            }
+        },
+        [this, rootPath](Dataset data, const QString& error, qint64) {
+            reconstructionRunning_ = false;
+            if (!error.isEmpty()) {
+                updateAvailableActions();
+                summaryLabel_->setText(QStringLiteral("状态：读取失败。%1").arg(error));
+                appendLog(QStringLiteral("读取失败：") + error);
+                QMessageBox::warning(this, QStringLiteral("无法读取输入"), error);
+                return;
+            }
+            leftPhaseRegions_ = data.leftRegions; rightPhaseRegions_ = data.rightRegions;
+            leftPhases_ = std::move(data.leftPhases);
+            rightPhases_ = std::move(data.rightPhases);
+            leftImages_ = std::move(data.leftImages);
+            rightImages_ = std::move(data.rightImages);
+            leftImageFileNames_ = std::move(data.leftFileNames);
+            rightImageFileNames_ = std::move(data.rightFileNames);
+            loadedImageCount_ = std::min(data.loadedLeftImageCount, data.loadedRightImageCount);
+            leftRoi_ = QRect();
+            rightRoi_ = QRect();
+            selectRoiButton_->setChecked(false);
+            imageView_->clearSelectedImageRoi();
+            imagesLoaded_ = true;
+            invalidateCoordinateLut();
+            rawPointCount_ = currentPointCount_ = 0;
+            pointCloudForExport_.reset();
+            pointCloudViewer_->clearPointCloud(
+                QStringLiteral("图像数据已改变，请执行重建"));
+            dataDirectoryEdit_->setText(QDir::toNativeSeparators(QDir(rootPath).absolutePath()));
+            populateImageList();
+            updateAvailableActions();
+            setPreviewIndex(0);
 
-    const QSize imageSize = leftImages_.front().size();
-    summaryLabel_->setText(
-        QStringLiteral("状态：每侧共同可用 %1 张，L %2×%3，R %4×%5。")
-            .arg(loadedImageCount_)
-            .arg(imageSize.width())
-            .arg(imageSize.height()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
-    QString completionMessage = QStringLiteral(
-        "读取完成：L 加载 %1 张，R 加载 %2 张；当前共同可用 %3 张。")
-                                    .arg(loadedLeftImageCount)
-                                    .arg(loadedRightImageCount)
-                                    .arg(loadedImageCount_);
-    if (ignoredLeftImageCount > 0 || ignoredRightImageCount > 0) {
-        completionMessage += QStringLiteral(" 已忽略多余图像：L %1 张，R %2 张。")
-                                 .arg(ignoredLeftImageCount)
-                                 .arg(ignoredRightImageCount);
-    }
-    appendLog(completionMessage);
+            const QSize imageSize = leftImages_.front().size();
+            summaryLabel_->setText(
+                QStringLiteral("状态：每侧共同可用 %1 张，L %2×%3，R %4×%5。")
+                    .arg(loadedImageCount_)
+                    .arg(imageSize.width())
+                    .arg(imageSize.height()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
+            QString completionMessage = QStringLiteral(
+                "读取完成：L 加载 %1 张，R 加载 %2 张；当前共同可用 %3 张。")
+                                            .arg(data.loadedLeftImageCount)
+                                            .arg(data.loadedRightImageCount)
+                                            .arg(loadedImageCount_);
+            if (data.ignoredLeftImageCount > 0 || data.ignoredRightImageCount > 0) {
+                completionMessage += QStringLiteral(" 已忽略多余图像：L %1 张，R %2 张。")
+                                         .arg(data.ignoredLeftImageCount)
+                                         .arg(data.ignoredRightImageCount);
+            }
+            appendLog(completionMessage);
+        });
     return true;
 }
 
@@ -1614,11 +1559,8 @@ void OfflinePage::updateMatchingModeUi()
     projectorYModulationLabel_->setVisible(dualPhase);
     modulationThresholdSpinBoxes_[1]->setVisible(dualPhase);
     fringeDirectionCombo_->setVisible(dualPhase);
-    epipolarSearchRadiusSpinBox_->setVisible(!dualPhase);
     projectorCoordinateSearchRadiusSpinBoxes_[1]->setVisible(dualPhase);
-    secondCoordinateSearchRadiusLabel_->setText(dualPhase
-        ? QStringLiteral("投影纵坐标")
-        : QStringLiteral("极线纵坐标"));
+    secondCoordinateSearchRadiusLabel_->setVisible(dualPhase);
     if (!dualPhase) {
         const QSignalBlocker blocker(fringeDirectionCombo_);
         fringeDirectionCombo_->setCurrentIndex(0);
@@ -1822,10 +1764,8 @@ void OfflinePage::clearCurrentRoi()
 
 void OfflinePage::invalidatePointCloud(const QString& reason)
 {
-    pointCloudAvailable_ = false;
-    pointCloudFiltered_ = false;
-    pointCloudHostCacheValid_ = false;
-    pointCloudForExport_.clear();
+    rawPointCount_ = currentPointCount_ = 0;
+    pointCloudForExport_.reset();
     pointCloudViewer_->clearPointCloud(reason);
     summaryLabel_->setText(QStringLiteral("状态：%1").arg(reason));
     updateAvailableActions();
@@ -1834,9 +1774,6 @@ void OfflinePage::invalidatePointCloud(const QString& reason)
 void OfflinePage::invalidateCoordinateLut()
 {
     coordinateLutAvailable_ = false;
-    if (reconstructor_ != nullptr) {
-        reconstructor_->clearCoordinateLut();
-    }
     if (coordinateLutStatusLabel_ != nullptr) {
         coordinateLutStatusLabel_->setText(
             QStringLiteral("未建立（重建前必须建立）"));
@@ -1871,10 +1808,6 @@ void OfflinePage::updateAvailableActions()
     matchingModeButton_->setEnabled(!reconstructionRunning_);
     inputModeButton_->setEnabled(!reconstructionRunning_);
     phaseEnhancementEditor_->setBusy(reconstructionRunning_);
-    disparityPlaneEditor_->setActive(subpixelMethodCombo_->currentData().toInt()
-        == int(SubpixelRefinementMethod::DisparityPlaneJoint));
-    disparityPlaneEditor_->setDual(dualPhaseMode());
-    disparityPlaneEditor_->setBusy(reconstructionRunning_);
     phaseEnhancementEditor_->setWrappedPhaseInput(phaseInputMode());
     phaseEnhancementEditor_->setEnabled(!reconstructionRunning_);
     subpixelMethodCombo_->setEnabled(!reconstructionRunning_);
@@ -1917,16 +1850,10 @@ void OfflinePage::updateAvailableActions()
 
     parameterModeCombo_->setEnabled(!reconstructionRunning_);
     parameterStack_->setEnabled(!reconstructionRunning_);
-    const std::size_t currentPointCount
-        = pointCloudAvailable_ && reconstructor_ != nullptr
-            ? reconstructor_->pointCloudCount() : 0;
-    filterPointCloudButton_->setEnabled(pointCloudAvailable_
-                                        && reconstructor_ != nullptr
-                                        && reconstructor_->hasPointCloud()
-                                        && !reconstructionRunning_);
-    displayCloudButton_->setEnabled(currentPointCount > 0
+    filterPointCloudButton_->setEnabled(rawPointCount_ > 0 && !reconstructionRunning_);
+    displayCloudButton_->setEnabled(currentPointCount_ > 0
                                     && !reconstructionRunning_);
-    exportPcdButton_->setEnabled(currentPointCount > 0
+    exportPcdButton_->setEnabled(currentPointCount_ > 0
                                  && !reconstructionRunning_);
 }
 

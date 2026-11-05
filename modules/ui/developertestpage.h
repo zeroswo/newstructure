@@ -1,6 +1,8 @@
 #ifndef DEVELOPERTESTPAGE_H
 #define DEVELOPERTESTPAGE_H
 
+#include "backgroundtask.h"
+
 #include <opencv2/core/mat.hpp>
 #include <QImage>
 #include <QRect>
@@ -14,7 +16,6 @@
 #include <vector>
 
 class PhaseEnhancementEditor;
-class DisparityPlaneEditor;
 class ImageView;
 class ThreeFrequencyFourStepReconstructor;
 class QCheckBox;
@@ -41,7 +42,6 @@ public:
 
 private:
     friend struct TiffPhaseUiTest;
-    friend struct DisparityPlaneUiTest;
     bool phaseInputMode() const;
     void switchInputMode();
     friend struct ModulationBandsUiTest;
@@ -109,8 +109,12 @@ private:
     void computePhaseMaps();
     void computePointResidual();
     void runAutomaticTuning();
+    struct RegionInput;
+    RegionInput regionInput(int cameraSide) const;
+    static bool selectCalculationRegion(const RegionInput& input, QRect* region, QString* errorMessage);
     bool calculationRegion(int cameraSide, QRect* region, QString* errorMessage) const;
     void computeDiagnosticMap(DiagnosticMapKind kind);
+    void finishDiagnosticMaps(std::vector<DisplayMap> maps, const QString& error, qint64 elapsed);
     void updateModeUi();
     void updateAvailableActions();
     void updateDisplayedMap();
@@ -137,7 +141,7 @@ private:
     const QImage& selectedSourceImage() const;
     std::array<int, 3> fringePeriods(int direction) const;
     const DisplayMap* currentDisplayMap() const;
-    DisplayMap makeDisplayMap(const QString& name,
+    static DisplayMap makeDisplayMap(const QString& name,
                               const QString& fileBaseName,
                               DisplayMapKind kind,
                               const QString& unit,
@@ -149,7 +153,8 @@ private:
                               int regionWidth,
                               int regionHeight,
                               std::vector<float> values,
-                              float displayUpperBound = 0.0F) const;
+                              float displayUpperBound = 0.0F,
+                              std::array<double, 2> modulationThresholds = {});
 
     QLineEdit* dataDirectoryEdit_ = nullptr;
     QLabel* dataStatusLabel_ = nullptr;
@@ -177,7 +182,6 @@ private:
     QLineEdit* calibrationEdit_ = nullptr;
     QPushButton* calibrationBrowseButton_ = nullptr;
     QComboBox* subpixelMethodCombo_ = nullptr;
-    DisparityPlaneEditor* disparityPlaneEditor_ = nullptr;
     std::array<QDoubleSpinBox*, 2> matchingRadiusSpinBoxes_{};
     QDoubleSpinBox* epipolarRadiusSpinBox_ = nullptr;
     QSpinBox* pointWindowSpinBox_ = nullptr;
@@ -225,6 +229,7 @@ private:
     bool imagesLoaded_ = false;
     bool phaseMapsAvailable_ = false;
     bool computationRunning_ = false;
+    BackgroundTask mapTask_;
     bool sourcePreviewActive_ = true;
 };
 

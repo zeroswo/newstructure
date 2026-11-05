@@ -31,6 +31,12 @@ public:
     std::unique_ptr<pcl::visualization::PCLVisualizer> visualizer;
 };
 
+struct PointCloudViewer::PreparedCloud
+{
+    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud{new pcl::PointCloud<pcl::PointXYZ>};
+    std::size_t inputPointCount = 0;
+};
+
 PointCloudViewer::PointCloudViewer(QWidget* parent)
     : QWidget(parent),
       impl_(std::make_unique<Impl>()),
@@ -69,11 +75,13 @@ void PointCloudViewer::setStatusText(const QString& text)
     update();
 }
 
-void PointCloudViewer::setPointCloud(std::vector<QVector3D> points)
+std::shared_ptr<PointCloudViewer::PreparedCloud> PointCloudViewer::preparePointCloud(
+    const std::vector<QVector3D>& points)
 {
-    inputPointCount_ = points.size();
-    impl_->cloud->clear();
-    impl_->cloud->reserve(points.size());
+    auto prepared = std::make_shared<PreparedCloud>();
+    prepared->inputPointCount = points.size();
+    auto& cloud = *prepared->cloud;
+    cloud.reserve(points.size());
 
     for (const QVector3D& point : points) {
         if (!std::isfinite(point.x()) || !std::isfinite(point.y())
@@ -88,12 +96,19 @@ void PointCloudViewer::setPointCloud(std::vector<QVector3D> points)
             continue;
         }
 
-        impl_->cloud->emplace_back(point.x(), point.y(), point.z());
+        cloud.emplace_back(point.x(), point.y(), point.z());
     }
 
-    impl_->cloud->width = static_cast<std::uint32_t>(impl_->cloud->size());
-    impl_->cloud->height = 1;
-    impl_->cloud->is_dense = true;
+    cloud.width = static_cast<std::uint32_t>(cloud.size());
+    cloud.height = 1;
+    cloud.is_dense = true;
+    return prepared;
+}
+
+void PointCloudViewer::setPointCloud(std::shared_ptr<PreparedCloud> points)
+{
+    inputPointCount_ = points->inputPointCount;
+    impl_->cloud = std::move(points->cloud);
     displayPointCount_ = impl_->cloud->size();
 
     if (displayPointCount_ == 0) {

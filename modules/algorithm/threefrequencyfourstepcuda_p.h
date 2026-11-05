@@ -4,7 +4,6 @@
 #include "phaseenhancement.h"
 #include "pointcloudresidual.h"
 #include "weightedplanefit.h"
-#include "disparityplanematching.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -57,7 +56,7 @@ struct MatchParameters
     std::array<std::array<int, 3>, 2> fringePeriods{{
         {{24, 26, 28}}, {{24, 26, 28}}
     }};
-    std::array<double, 2> projectorCoordinateBinSizePixels{{3.5, 3.5}};
+    double projectorCoordinateBinSizePixels = 3.5;
     std::array<double, 2> projectorCoordinateSearchRadiusPixels{{3.5, 3.5}};
     std::array<double, 2> maximumHeterodyneResidualRadians{{0.2, 0.2}};
     std::array<bool, 2> rejectInconsistentMiddleFrequencyOrder{{true, true}};
@@ -68,7 +67,7 @@ struct MatchParameters
                                                        FringeOrientation::Horizontal}};
     PhaseEnhancementOptions phaseEnhancement;
     SubpixelRefinementMethod subpixelMethod = SubpixelRefinementMethod::CentralDifference;
-    DisparityPlaneOptions disparityPlane;
+    bool retainMatchDiagnostics = true; // Download per-pixel indices and costs on request.
     bool retainOrganizedPointMap = false;
 };
 
@@ -84,15 +83,8 @@ struct Output
     std::vector<std::int32_t> rightIndexForLeft;
     std::vector<float> matchCost;
     std::size_t pointCloudCount = 0;
+    std::size_t coarseMatchedCount = 0;
     std::size_t subpixelRefinedCount = 0;
-    std::size_t planeRefinedCount = 0;
-    std::size_t quadraticRefinedCount = 0;
-    std::size_t epipolarRefinedCount = 0;
-    std::size_t jointRefinedCount = 0;
-    std::size_t jointFallbackCount = 0;
-    std::size_t jointSupportFailureCount = 0;
-    std::size_t jointSolverFailureCount = 0;
-    std::size_t jointAcceptanceFailureCount = 0;
 };
 
 struct RadiusOutlierParameters

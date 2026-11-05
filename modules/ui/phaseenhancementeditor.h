@@ -29,26 +29,51 @@
 class PhaseEnhancementEditor : public QWidget
 {
 public:
-    explicit PhaseEnhancementEditor(QWidget* parent = nullptr) : QWidget(parent)
+    enum class Mode { SwtOnly, Research };
+
+    explicit PhaseEnhancementEditor(QWidget* parent = nullptr, Mode mode = Mode::Research)
+        : QWidget(parent), research_(mode == Mode::Research)
     {
         auto* outer = new QVBoxLayout(this);
-        auto* title = new QLabel(QStringLiteral("从上到下处理 C/S；勾选启用，选择模块参数后可上移或下移。"), this);
-        title->setWordWrap(true); outer->addWidget(title);
-        orderLayout_ = new QVBoxLayout; outer->addLayout(orderLayout_);
-        auto* moves = new QHBoxLayout;
-        up_ = new QPushButton(QStringLiteral("上移所选模块"), this); up_->setObjectName("phaseStageUp");
-        down_ = new QPushButton(QStringLiteral("下移所选模块"), this); down_->setObjectName("phaseStageDown");
-        moves->addWidget(up_); moves->addWidget(down_); outer->addLayout(moves);
-        stack_ = new QStackedWidget(this); stack_->setObjectName("phaseStageParameters"); outer->addWidget(stack_);
-        for (int i = 0; i < 4; ++i) {
-            panels_[i] = new QWidget(stack_); stack_->addWidget(panels_[i]);
-            forms_[i] = new QFormLayout(panels_[i]); forms_[i]->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        auto* swtParameters = new QWidget(this);
+        if (research_) {
+            auto* title = new QLabel(QStringLiteral("从上到下处理 C/S；勾选启用，选择模块参数后可上移或下移。"), this);
+            title->setWordWrap(true); outer->addWidget(title);
+            orderLayout_ = new QVBoxLayout; outer->addLayout(orderLayout_);
+            auto* moves = new QHBoxLayout;
+            up_ = new QPushButton(QStringLiteral("上移所选模块"), this); up_->setObjectName("phaseStageUp");
+            down_ = new QPushButton(QStringLiteral("下移所选模块"), this); down_->setObjectName("phaseStageDown");
+            moves->addWidget(up_); moves->addWidget(down_); outer->addLayout(moves);
+            stack_ = new QStackedWidget(this); stack_->setObjectName("phaseStageParameters"); outer->addWidget(stack_);
+            panels_[0] = swtParameters;
+            for (int i = 0; i < 4; ++i) {
+                if (i != 0) panels_[i] = new QWidget(stack_);
+                stack_->addWidget(panels_[i]);
+                forms_[i] = new QFormLayout(panels_[i]); forms_[i]->setRowWrapPolicy(QFormLayout::WrapLongRows);
+            }
+        } else {
+            forms_[0] = new QFormLayout(swtParameters);
         }
         auto* form = forms_[0];
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-        swtEnabled_ = new QCheckBox(QStringLiteral("SWT 小波"), this);
+        swtEnabled_ = new QCheckBox(research_ ? QStringLiteral("小波滤波") : QStringLiteral("启用 SWT 平稳小波"), this);
         swtEnabled_->setObjectName(QStringLiteral("phaseSwtEnabled"));
         swtEnabled_->setToolTip(QStringLiteral("直接处理原始C/S分量。可选择原生幅度或逐像素归一化；归一化模式滤后乘回输入幅度，最后统一合成相位"));
+
+        method_ = new QComboBox(this); method_->setObjectName("phaseWaveletMethod");
+        method_->addItem(QStringLiteral("SWT 平稳小波"), int(WaveletMethod::Swt));
+        if (research_) {
+            method_->addItem(QStringLiteral("DTCWT 双树复小波"), int(WaveletMethod::Dtcwt));
+            form->addRow(QStringLiteral("小波方法"), method_);
+        } else {
+            method_->hide();
+            outer->addWidget(swtEnabled_);
+            outer->addWidget(swtParameters);
+        }
+        waveletStack_ = new QStackedWidget(this); form->addRow(waveletStack_);
+        auto* swtPanel = new QWidget(waveletStack_); waveletStack_->addWidget(swtPanel);
+        form = new QFormLayout(swtPanel); form->setContentsMargins(0,0,0,0);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
         swtJoint_ = new QCheckBox(QStringLiteral("三频联合滤波"), this);
         swtJoint_->setObjectName(QStringLiteral("phaseSwtJointFrequencies"));
@@ -99,6 +124,28 @@ public:
             weights_[j]->setToolTip(QStringLiteral("只处理LH/HL/HH，保留低频近似；0为保留该层细节"));
             form->addRow(QStringLiteral("SWT 第%1层阈值权重").arg(j + 1), weights_[j]);
         }
+        connect(swtEnabled_, &QCheckBox::toggled, this,
+                [this](bool) { updateControls(); changed(); });
+        connect(swtJoint_, &QCheckBox::toggled, this, [this](bool) { changed(); });
+        connect(levels_, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this](int) { updateControls(); changed(); });
+        connect(noiseEstimation_, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [this](int) { updateControls(); changed(); });
+        for (auto* combo : {source_, wavelet_})
+            connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                    [this](int) { changed(); });
+        connect(noiseWindow_, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this](int value) { if (value % 2 == 0) { noiseWindow_->setValue(value + 1); return; } changed(); });
+        connect(strength_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                [this](double) { changed(); });
+        for (auto* spin : weights_)
+            connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                    [this](double) { changed(); });
+        if (!research_) {
+            updateControls();
+            return;
+        }
+        buildDtcwtControls();
         form = forms_[1];
         tvEnabled_ = new QCheckBox(QStringLiteral("TV 总变分"), this);
         tvEnabled_->setObjectName(QStringLiteral("phaseTvEnabled"));
@@ -129,7 +176,7 @@ public:
         form->addRow(QStringLiteral("TV 步长 τ=σ"), tvStep_);
         buildComplexControls();
         checks_ = {{swtEnabled_, tvEnabled_, bmEnabled_, wffEnabled_}};
-        const QStringList names{QStringLiteral("SWT"), QStringLiteral("TV"), QStringLiteral("BM3D"), QStringLiteral("WFF")};
+        const QStringList names{QStringLiteral("小波"), QStringLiteral("TV"), QStringLiteral("BM3D"), QStringLiteral("WFF")};
         for (int i = 0; i < 4; ++i) {
             rows_[i] = new QWidget(this); auto* row = new QHBoxLayout(rows_[i]); row->setContentsMargins(0, 0, 0, 0);
             numbers_[i] = new QLabel(QString::number(i + 1), rows_[i]); row->addWidget(numbers_[i]); row->addWidget(checks_[i], 1);
@@ -141,30 +188,11 @@ public:
         connect(up_, &QPushButton::clicked, this, [this]() { moveStage(-1); });
         connect(down_, &QPushButton::clicked, this, [this]() { moveStage(1); });
         help_ = new QLabel(this); help_->setWordWrap(true); outer->addWidget(help_);
-        connect(swtEnabled_, &QCheckBox::toggled, this,
-                [this](bool) { updateControls(); changed(); });
-        connect(swtJoint_, &QCheckBox::toggled, this, [this](bool) { changed(); });
-        connect(tvEnabled_, &QCheckBox::toggled, this,
-                [this](bool) { updateControls(); changed(); });
-        connect(levels_, qOverload<int>(&QSpinBox::valueChanged), this,
-                [this](int) { updateControls(); changed(); });
-        connect(noiseEstimation_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-                [this](int) { updateControls(); changed(); });
-        for (auto* combo : {source_, wavelet_, tvSource_})
-            connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this,
-                    [this](int) { changed(); });
-        connect(noiseWindow_, qOverload<int>(&QSpinBox::valueChanged), this,
-                [this](int value) { if (value % 2 == 0) { noiseWindow_->setValue(value + 1); return; } changed(); });
-        connect(strength_, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-                [this](double) { changed(); });
+        connect(tvEnabled_, &QCheckBox::toggled, this, [this](bool) { updateControls(); changed(); });
+        connect(tvSource_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { changed(); });
         for (auto* spin : {tvStrength_, tvStep_})
-            connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-                    [this](double) { changed(); });
-        connect(tvIterations_, qOverload<int>(&QSpinBox::valueChanged), this,
-                [this](int) { changed(); });
-        for (auto* spin : weights_)
-            connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-                    [this](double) { changed(); });
+            connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double) { changed(); });
+        connect(tvIterations_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { changed(); });
         updateControls();
     }
 
@@ -172,6 +200,7 @@ public:
     {
         PhaseEnhancementOptions value;
         value.enableSwt = swtEnabled_->isChecked();
+        value.waveletMethod = static_cast<WaveletMethod>(method_->currentData().toInt());
         value.swtJointFrequencies = swtJoint_->isChecked();
         value.swtLevels = levels_->value();
         value.swtInputSource = wrappedPhaseInput_ ? SwtInputSource::NormalizedComponents
@@ -181,6 +210,14 @@ public:
         for (int j = 0; j < kMaximumSwtLevels; ++j) value.swtLayerWeights[j] = weights_[j]->value();
         value.swtNoiseEstimation = static_cast<SwtNoiseEstimation>(noiseEstimation_->currentData().toInt());
         value.swtNoiseWindowSize = noiseWindow_->value();
+        if (!research_) return value;
+        auto& d = value.dtcwt;
+        d.levels = dtLevels_->value(); d.strength = dtStrength_->value();
+        d.filterBank = static_cast<DtcwtFilterBank>(dtBank_->currentData().toInt());
+        d.inputSource = wrappedPhaseInput_ ? SwtInputSource::NormalizedComponents
+            : static_cast<SwtInputSource>(dtSource_->currentData().toInt());
+        d.automaticNoise = dtAuto_->isChecked(); d.noiseSigma = dtSigma_->value(); d.noiseFloor = dtFloor_->value();
+        for (int j=0;j<kMaximumDtcwtLevels;++j) d.layerWeights[j]=dtWeights_[j]->value();
         value.enableTv = tvEnabled_->isChecked();
         value.tvInputSource = wrappedPhaseInput_ ? TvInputSource::NormalizedComponents
             : static_cast<TvInputSource>(tvSource_->currentData().toInt());
@@ -216,8 +253,9 @@ public:
     void setWrappedPhaseInput(bool enabled)
     {
         if (wrappedPhaseInput_ == enabled) return;
-        const std::array<QComboBox*, 4> sources{{source_, tvSource_, bmSource_, wffSource_}};
-        for (int i = 0; i < 4; ++i) {
+        const std::array<QComboBox*, 5> sources{{source_, tvSource_, bmSource_, wffSource_, dtSource_}};
+        for (int i = 0; i < 5; ++i) {
+            if (!sources[i]) continue;
             const QSignalBlocker blocker(sources[i]); if (enabled) intensitySources_[i] = sources[i]->currentIndex();
             sources[i]->setItemText(1, enabled ? QStringLiteral("单位圆 C/S（由 TIFF 相位构造）") : QStringLiteral("归一化 C/S（滤后还原幅度）"));
             sources[i]->setCurrentIndex(enabled ? 1 : intensitySources_[i]);
@@ -229,7 +267,7 @@ public:
     {
         const auto value = options();
         std::array<QString, 4> details;
-        if (value.enableSwt) {
+        if (value.enableSwt && value.waveletMethod == WaveletMethod::Swt) {
             QStringList weights;
             for (int j = 0; j < value.swtLevels; ++j)
                 weights.append(QString::number(value.swtLayerWeights[j]));
@@ -243,6 +281,16 @@ public:
                 .arg(source, QString::fromLatin1(swtWaveletName(value.swtWavelet)))
                 .arg(value.swtLevels).arg(value.swtStrength).arg(weights.join('/')).arg(estimation)
                 .arg(value.swtJointFrequencies ? QStringLiteral("三频联合") : QStringLiteral("逐频滤波")));
+        }
+        if (value.enableSwt && value.waveletMethod == WaveletMethod::Dtcwt) {
+            const auto& d=value.dtcwt; QStringList weights;
+            for(int j=0;j<d.levels;++j) weights << QString::number(d.layerWeights[j]);
+            details[0]=QStringLiteral("DTCWT %1，%2层，%3，α=%4，层权重=%5，%6，逐频C/S联合软阈值")
+                .arg(QString::fromLatin1(dtcwtFilterBankName(d.filterBank))).arg(d.levels)
+                .arg(d.inputSource==SwtInputSource::RawComponents ? QStringLiteral("原生C/S") : QStringLiteral("归一化C/S，滤后还原幅度"))
+                .arg(d.strength).arg(weights.join('/'))
+                .arg(d.automaticNoise ? QStringLiteral("逐层逐方向MAD，下限=%1").arg(d.noiseFloor)
+                     : QStringLiteral("手动系数σ=%1").arg(d.noiseSigma));
         }
         if (value.enableTv) {
             const QString source = value.tvInputSource == TvInputSource::RawComponents
@@ -287,6 +335,53 @@ protected:
         return QWidget::eventFilter(watched, event);
     }
 private:
+    void buildDtcwtControls()
+    {
+        auto* panel=new QWidget(waveletStack_); waveletStack_->addWidget(panel);
+        auto* form=new QFormLayout(panel); form->setContentsMargins(0,0,0,0);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        const DtcwtOptions d;
+        auto* help=new QLabel(QStringLiteral("逐频处理 C/S，每层六个方向；C/S 共用软阈值增益，保留最终低频。参数独立于 SWT。"),panel);
+        help->setWordWrap(true); form->addRow(help);
+        dtSource_=new QComboBox(panel); dtSource_->setObjectName("phaseDtcwtInputSource");
+        dtSource_->addItem(QStringLiteral("原生 C/S（保留幅度）"),0);
+        dtSource_->addItem(QStringLiteral("归一化 C/S（滤后还原幅度）"),1); dtSource_->setCurrentIndex(int(d.inputSource));
+        form->addRow(QStringLiteral("输入来源"),dtSource_);
+        dtBank_=new QComboBox(panel); dtBank_->setObjectName("phaseDtcwtFilterBank");
+        for(auto bank:{DtcwtFilterBank::NearSymA_QshiftA,DtcwtFilterBank::NearSymA_QshiftB})
+            dtBank_->addItem(QString::fromLatin1(dtcwtFilterBankName(bank)),int(bank));
+        dtBank_->setToolTip(QStringLiteral("首层 near_sym_a；后续配对滤波器 qshift_a（10抽头）或 qshift_b（14抽头）。"));
+        form->addRow(new QLabel(QStringLiteral("配对滤波器组"),panel));
+        form->addRow(dtBank_);
+        dtLevels_=new QSpinBox(panel); dtLevels_->setObjectName("phaseDtcwtLevels");
+        dtLevels_->setRange(1,kMaximumDtcwtLevels); dtLevels_->setValue(d.levels);
+        form->addRow(QStringLiteral("分解层数"),dtLevels_);
+        dtStrength_=makeDouble("phaseDtcwtStrength",0,kMaximumSwtThresholdMultiplier,d.strength);
+        dtStrength_->setDecimals(4); form->addRow(QStringLiteral("去噪强度 α"),dtStrength_);
+        dtStrength_->setToolTip(QStringLiteral("四实分量联合阈值 = 2 × α × 层权重 × 系数噪声σ；0精确旁路。不可直接套用SWT强度。"));
+        dtAuto_=new QCheckBox(QStringLiteral("逐层逐方向 MAD 自动估噪"),panel);
+        dtAuto_->setObjectName("phaseDtcwtAutomaticNoise"); dtAuto_->setChecked(d.automaticNoise); form->addRow(dtAuto_);
+        dtSigma_=makeDouble("phaseDtcwtNoiseSigma",0,10000,d.noiseSigma); dtSigma_->setDecimals(6);
+        dtFloor_=makeDouble("phaseDtcwtNoiseFloor",0,10000,d.noiseFloor); dtFloor_->setDecimals(6);
+        dtSigma_->setToolTip(QStringLiteral("小波系数每实分量的标准差；不是原图噪声或相位弧度。自动模式分别估计C/S实虚部MAD，合并为RMS。"));
+        dtAuto_->setToolTip(QStringLiteral("每方向最多抽样4096个位置；真实纹理也可能影响MAD估计，必要时使用手动σ。"));
+        form->addRow(QStringLiteral("手动系数噪声 σ"),dtSigma_);
+        form->addRow(QStringLiteral("自动估噪下限"),dtFloor_);
+        for(int j=0;j<kMaximumDtcwtLevels;++j) {
+            const auto name=QStringLiteral("phaseDtcwtWeight%1").arg(j+1).toLatin1();
+            dtWeights_[j]=makeDouble(name.constData(),0,kMaximumSwtLayerWeight,d.layerWeights[j]);
+            dtWeights_[j]->setDecimals(6); dtWeights_[j]->setValue(d.layerWeights[j]);
+            dtWeights_[j]->setToolTip(QStringLiteral("0保留本层全部细节；只使用所选层数以内的权重。"));
+            form->addRow(QStringLiteral("第%1层阈值权重").arg(j+1),dtWeights_[j]);
+            connect(dtWeights_[j],qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this](double){changed();});
+        }
+        for(auto* combo:{method_,dtSource_,dtBank_})
+            connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[this](int){updateControls();changed();});
+        connect(dtLevels_,qOverload<int>(&QSpinBox::valueChanged),this,[this](int){updateControls();changed();});
+        connect(dtAuto_,&QCheckBox::toggled,this,[this](bool){updateControls();changed();});
+        for(auto* spin:{dtStrength_,dtSigma_,dtFloor_})
+            connect(spin,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this](double){changed();});
+    }
     static QString sourceText(ComplexInputSource source)
     {
         return source == ComplexInputSource::RawComponents ? QStringLiteral("原生 C/S")
@@ -436,7 +531,10 @@ private:
     void updateControls()
     {
         swtEnabled_->setEnabled(!busy_);
-        const bool swt = !busy_ && swtEnabled_->isChecked();
+        const bool wavelet = !busy_ && swtEnabled_->isChecked();
+        const bool isDtcwt = method_->currentData().toInt()==int(WaveletMethod::Dtcwt);
+        method_->setEnabled(wavelet); waveletStack_->setCurrentIndex(isDtcwt?1:0);
+        const bool swt = wavelet && !isDtcwt;
         levels_->setEnabled(swt);
         swtJoint_->setEnabled(swt);
         source_->setEnabled(swt && !wrappedPhaseInput_);
@@ -447,6 +545,12 @@ private:
             && noiseEstimation_->currentData().toInt() == static_cast<int>(SwtNoiseEstimation::SlidingWindow));
         for (int j = 0; j < kMaximumSwtLevels; ++j)
             weights_[j]->setEnabled(swt && j < levels_->value());
+        if (!research_) return;
+        const bool dt = wavelet && isDtcwt;
+        dtSource_->setEnabled(dt && !wrappedPhaseInput_); dtBank_->setEnabled(dt);
+        dtLevels_->setEnabled(dt); dtStrength_->setEnabled(dt); dtAuto_->setEnabled(dt);
+        dtSigma_->setEnabled(dt && !dtAuto_->isChecked()); dtFloor_->setEnabled(dt && dtAuto_->isChecked());
+        for(int j=0;j<kMaximumDtcwtLevels;++j) dtWeights_[j]->setEnabled(dt && j<dtLevels_->value());
         tvEnabled_->setEnabled(!busy_);
         const bool tv = !busy_ && tvEnabled_->isChecked();
         tvSource_->setEnabled(tv && !wrappedPhaseInput_);
@@ -475,13 +579,18 @@ private:
         }
         const auto position = std::find(order_.begin(), order_.end(), selected_) - order_.begin();
         up_->setEnabled(!busy_ && position > 0); down_->setEnabled(!busy_ && position < 3);
-        QStringList names; const QStringList labels{QStringLiteral("SWT"), QStringLiteral("TV"), QStringLiteral("BM3D"), QStringLiteral("WFF")};
+        QStringList names; const QStringList labels{isDtcwt ? QStringLiteral("DTCWT") : QStringLiteral("SWT"), QStringLiteral("TV"), QStringLiteral("BM3D"), QStringLiteral("WFF")};
         for (int i : order_) if (checks_[i]->isChecked()) names << labels[i];
         help_->setText((wrappedPhaseInput_ ? QStringLiteral("TIFF → 单位圆 C/S") : QStringLiteral("原始 C/S"))
             + (names.isEmpty() ? QString() : QStringLiteral(" → ") + names.join(QStringLiteral(" → ")))
             + QStringLiteral(" → atan2 合成相位 → 三频展开。参数改变后需重新运行。"));
     }
     QCheckBox* swtEnabled_ = nullptr;
+    QComboBox *method_=nullptr,*dtSource_=nullptr,*dtBank_=nullptr;
+    QStackedWidget* waveletStack_=nullptr;
+    QSpinBox* dtLevels_=nullptr; QCheckBox* dtAuto_=nullptr;
+    QDoubleSpinBox *dtStrength_=nullptr,*dtSigma_=nullptr,*dtFloor_=nullptr;
+    std::array<QDoubleSpinBox*,kMaximumDtcwtLevels> dtWeights_{};
     QCheckBox* swtJoint_ = nullptr;
     QSpinBox* levels_ = nullptr;
     QComboBox* source_ = nullptr;
@@ -496,9 +605,11 @@ private:
     QSpinBox* tvIterations_ = nullptr;
     QDoubleSpinBox* tvStep_ = nullptr;
     std::function<void()> callback_;
+    const bool research_;
     bool busy_ = false;
     bool wrappedPhaseInput_ = false;
-    std::array<int, 4> intensitySources_{{0, 1, 1, 1}}, order_{{0, 1, 2, 3}};
+    std::array<int, 5> intensitySources_{{0, 1, 1, 1, 1}};
+    std::array<int, 4> order_{{0, 1, 2, 3}};
     int selected_ = 0; QVBoxLayout* orderLayout_ = nullptr; QStackedWidget* stack_ = nullptr;
     std::array<QWidget*, 4> panels_{}, rows_{}; std::array<QFormLayout*, 4> forms_{};
     std::array<QCheckBox*, 4> checks_{}; std::array<QPushButton*, 4> selectors_{}; std::array<QLabel*, 4> numbers_{};

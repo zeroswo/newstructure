@@ -1,7 +1,6 @@
 #include "developertestpage.h"
 #include "phaseinputio.h"
 #include "phaseenhancementeditor.h"
-#include "disparityplaneeditor.h"
 #include "responsivepanels.h"
 #include "measurementpagestyle.h"
 #include "measurementparameterstack.h"
@@ -18,13 +17,11 @@
 #include <QListWidget>
 #include <QStackedWidget>
 #include <QTextEdit>
-#include <QApplication>
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
 #include <QDir>
 #include <QDoubleSpinBox>
-#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileInfoList>
@@ -202,6 +199,21 @@ void configurePathEdit(QLineEdit* edit)
         QStringLiteral("请选择包含 L 和 R 子文件夹的数据目录"));
 }
 
+void copyStereoFrames(ThreeFrequencyFourStepImages& images, bool dual,
+                      const std::array<QImage, 24>& left, const std::array<QImage, 24>& right)
+{
+    for (int direction = 0; direction < (dual ? 2 : 1); ++direction) {
+        const int offset = kImageCountPerDirection * threeFrequencyFourStepInputGroup(direction, dual);
+        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
+            for (int step = 0; step < kPhaseStepCount; ++step) {
+                const int index = offset + frequency * kPhaseStepCount + step;
+                images.left[direction][frequency][step] = copyToOpenCvGrayscale(left[index]);
+                images.right[direction][frequency][step] = copyToOpenCvGrayscale(right[index]);
+            }
+        }
+    }
+}
+
 } // namespace
 
 DeveloperTestPage::DeveloperTestPage(QWidget* parent)
@@ -216,6 +228,7 @@ DeveloperTestPage::DeveloperTestPage(QWidget* parent)
 
 DeveloperTestPage::~DeveloperTestPage()
 {
+    mapTask_.stop();
     if (tuningCancellation_) tuningCancellation_->store(true);
     if (pointWorker_) pointWorker_->wait();
 }
@@ -430,10 +443,7 @@ QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
     subpixelMethodCombo_ = new QComboBox(matchingParameters);
     subpixelMethodCombo_->setObjectName(QStringLiteral("pointResidualSubpixelMethod"));
     subpixelMethodCombo_->addItem(QStringLiteral("中心差分"), int(SubpixelRefinementMethod::CentralDifference));
-    subpixelMethodCombo_->addItem(QStringLiteral("5×5 一次平面"), int(SubpixelRefinementMethod::WeightedPlane5x5));
-    subpixelMethodCombo_->addItem(QStringLiteral("5×5 二次曲面"), int(SubpixelRefinementMethod::Quadratic5x5));
     subpixelMethodCombo_->addItem(QStringLiteral("一阶极线匹配"), int(SubpixelRefinementMethod::EpipolarPlane1D));
-    subpixelMethodCombo_->addItem(QStringLiteral("邻域视差平面联合匹配"), int(SubpixelRefinementMethod::DisparityPlaneJoint));
     subpixelMethodCombo_->setCurrentIndex(3);
     matchingForm->addRow(QStringLiteral("亚像素匹配"), subpixelMethodCombo_);
     auto* radiusRow = new QWidget(matchingParameters);
@@ -456,8 +466,6 @@ QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
     epipolarRadiusSpinBox_->setSuffix(QStringLiteral(" px"));
     matchingForm->addRow(QStringLiteral("极线搜索半径"), epipolarRadiusSpinBox_);
     matchingLayout->addLayout(matchingForm);
-    disparityPlaneEditor_ = new DisparityPlaneEditor(matchingParameters);
-    matchingLayout->addWidget(disparityPlaneEditor_);
     matchingLayout->addStretch();
     parameterStack_->addWidget(matchingParameters);
     auto* enhancementBox = new QGroupBox(QStringLiteral("图像增强"), parameterStack_);
@@ -488,7 +496,7 @@ QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
     bandsForm->addRow(bandsHint);
     enhancementLayout->addWidget(bandsBox);
     // Use the same absolute-phase method selector as offline reconstruction.
-    phaseEnhancementEditor_ = new PhaseEnhancementEditor(enhancementBox);
+    phaseEnhancementEditor_ = new PhaseEnhancementEditor(enhancementBox, PhaseEnhancementEditor::Mode::SwtOnly);
     enhancementLayout->addWidget(phaseEnhancementEditor_);
     enhancementLayout->addStretch();
     parameterStack_->addWidget(enhancementBox);
@@ -628,7 +636,7 @@ QWidget* DeveloperTestPage::createExecutionPanel(QWidget* parent)
         QStringLiteral(
             "<b>包裹相位：</b>C=I1-I3，S=I4-I2，"
             "φ(x,y)=atan2(S,C)，并映射到 [0,2π)。"
-            "按所选顺序的SWT/TV/BM3D/WFF增强C/S，最后用atan2合成相位。在最终矩形内计算全部像素，每个频率分别输出一张。"));
+            "按所选顺序的小波(SWT/DTCWT)/TV/BM3D/WFF增强C/S，最后用atan2合成相位。在最终矩形内计算全部像素，每个频率分别输出一张。"));
     setCalculationHelp(
         averageIntensityButton_,
         QStringLiteral(
@@ -638,12 +646,12 @@ QWidget* DeveloperTestPage::createExecutionPanel(QWidget* parent)
         cosineComponentButton_,
         QStringLiteral(
             "<b>余弦分量：</b>C(x,y)=I1-I3。"
-            "原始分量进入所选顺序的SWT/TV/BM3D/WFF完整增强流程后，展示最终C。归一化滤波后还原输入幅度。每个频率分别输出一张。"));
+            "原始分量进入所选顺序的小波(SWT/DTCWT)/TV/BM3D/WFF完整增强流程后，展示最终C。归一化滤波后还原输入幅度。每个频率分别输出一张。"));
     setCalculationHelp(
         sineComponentButton_,
         QStringLiteral(
             "<b>正交分量：</b>S(x,y)=I4-I2。"
-            "原始分量进入所选顺序的SWT/TV/BM3D/WFF完整增强流程后，展示最终S。归一化滤波后还原输入幅度。每个频率分别输出一张。"));
+            "原始分量进入所选顺序的小波(SWT/DTCWT)/TV/BM3D/WFF完整增强流程后，展示最终S。归一化滤波后还原输入幅度。每个频率分别输出一张。"));
     setCalculationHelp(
         modulationButton_,
         QStringLiteral(
@@ -782,7 +790,6 @@ void DeveloperTestPage::connectUi()
     connect(calibrationEdit_, &QLineEdit::textChanged, this, invalidatePointResidual);
     connect(subpixelMethodCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
         [this, invalidatePointResidual](int) { updateAvailableActions(); invalidatePointResidual(); });
-    disparityPlaneEditor_->onChanged(invalidatePointResidual);
     for (auto* spin : matchingRadiusSpinBoxes_)
         connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, invalidatePointResidual);
     for (auto* spin : {epipolarRadiusSpinBox_, pointSpatialSigmaSpinBox_, pointHuberFactorSpinBox_, pointColorUpperSpinBox_})
@@ -952,118 +959,144 @@ void DeveloperTestPage::selectDataDirectory()
 
 bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
 {
-    const QDir rootDirectory(rootPath);
-    const QString leftPath = findSideDirectory(rootDirectory, QStringLiteral("L"));
-    const QString rightPath = findSideDirectory(rootDirectory, QStringLiteral("R"));
-    if (leftPath.isEmpty() || rightPath.isEmpty()) {
-        QMessageBox::warning(
-            this, QStringLiteral("无法读取图像"),
-            QStringLiteral("所选目录必须同时包含 L 和 R 子文件夹。未改变已加载的数据。"));
-        return false;
-    }
-
-    std::array<QImage, kMaximumImageCount> leftImages;
-    std::array<QImage, kMaximumImageCount> rightImages;
-    std::array<QString, kMaximumImageCount> leftNames;
-    std::array<QString, kMaximumImageCount> rightNames;
-    int leftCount = 0;
-    int rightCount = 0;
-    std::array<cv::Mat, 6> leftPhases, rightPhases;
-    phase_input::Regions leftRegions, rightRegions;
-    int ignoredLeft = 0, ignoredRight = 0;
-    QString errorMessage;
-    if (phaseInputMode()) {
-        if (!phase_input::readCamera(leftPath, QStringLiteral("左相机L"), &leftPhases, &leftImages, &leftNames, &leftCount, &ignoredLeft, &errorMessage, &leftRegions)
-            || !phase_input::readCamera(rightPath, QStringLiteral("右相机R"), &rightPhases, &rightImages, &rightNames, &rightCount, &ignoredRight, &errorMessage, &rightRegions)
-            || leftCount != rightCount) {
-            if (errorMessage.isEmpty()) errorMessage = QStringLiteral("左右TIFF必须都有3张或都有6张，避免方向对应错误。");
-            QMessageBox::warning(this, QStringLiteral("无法读取相位"), errorMessage);
-            return false;
-        }
-    } else if (!readCameraImages(leftPath, QStringLiteral("左相机 L"),
-                          &leftImages, &leftNames, &leftCount, &errorMessage)
-        || !readCameraImages(rightPath, QStringLiteral("右相机 R"),
-                             &rightImages, &rightNames, &rightCount,
-                             &errorMessage)) {
-        QMessageBox::warning(this, QStringLiteral("无法读取图像"), errorMessage);
-        return false;
-    }
-
-
-    leftPhaseRegions_ = leftRegions; rightPhaseRegions_ = rightRegions;
-    leftPhases_ = std::move(leftPhases);
-    rightPhases_ = std::move(rightPhases);
-    leftImages_ = std::move(leftImages);
-    rightImages_ = std::move(rightImages);
-    loadedImageCount_ = std::min(leftCount, rightCount);
-    imagesLoaded_ = true;
-    cameraRois_ = {};
+    if (computationRunning_) return false;
+    computationRunning_ = true;
     selectRoiButton_->setChecked(false);
-    dataDirectoryEdit_->setText(
-        QDir::toNativeSeparators(rootDirectory.absolutePath()));
-    dataStatusLabel_->setText(
-        QStringLiteral("每侧共同可用 %1 张，L %2×%3；当前模式需要每侧 %4 张，R %5×%6。")
-            .arg(loadedImageCount_)
-            .arg(leftImages_.front().width())
-            .arg(leftImages_.front().height())
-            .arg(requiredImageCount()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
-    displayMaps_.clear();
-    clearPhaseMaps(QStringLiteral("图像数据已加载，可框选ROI，再计算对应图像。"));
-    if (ignoredLeft || ignoredRight) setStatus(QStringLiteral("已忽略多余TIFF：L %1张，R %2张。").arg(ignoredLeft).arg(ignoredRight));
-    updateModeUi();
-    showSourceImage();
     updateAvailableActions();
+    setStatus(QStringLiteral("状态：正在读取左右相机图像……"));
+    struct Dataset {
+        std::array<QImage, kMaximumImageCount> leftImages, rightImages;
+        std::array<cv::Mat, 6> leftPhases, rightPhases;
+        phase_input::Regions leftRegions{}, rightRegions{};
+        int leftCount = 0, rightCount = 0;
+        int ignoredLeft = 0, ignoredRight = 0;
+    };
+    mapTask_.start<Dataset>(this,
+        [rootPath, wrapped = phaseInputMode()](Dataset& data, QString& error) {
+            const QDir rootDirectory(rootPath);
+            const QString leftPath = findSideDirectory(rootDirectory, QStringLiteral("L"));
+            const QString rightPath = findSideDirectory(rootDirectory, QStringLiteral("R"));
+            if (leftPath.isEmpty() || rightPath.isEmpty()) {
+                error = QStringLiteral("所选目录必须同时包含 L 和 R 子文件夹。");
+                return;
+            }
+            std::array<QString, kMaximumImageCount> leftNames, rightNames;
+            if (wrapped) {
+                if (phase_input::readCamera(leftPath, QStringLiteral("左相机 L"), &data.leftPhases, &data.leftImages,
+                                            &leftNames, &data.leftCount, &data.ignoredLeft, &error, &data.leftRegions)
+                    && phase_input::readCamera(rightPath, QStringLiteral("右相机 R"), &data.rightPhases, &data.rightImages,
+                                               &rightNames, &data.rightCount, &data.ignoredRight, &error, &data.rightRegions)
+                    && data.leftCount != data.rightCount) {
+                    error = QStringLiteral("左右TIFF必须都有3张或都有6张，避免方向对应错误。");
+                }
+            } else if (readCameraImages(leftPath, QStringLiteral("左相机 L"), &data.leftImages, &leftNames, &data.leftCount, &error)) {
+                readCameraImages(rightPath, QStringLiteral("右相机 R"), &data.rightImages, &rightNames, &data.rightCount, &error);
+            }
+        },
+        [this, rootPath](Dataset data, const QString& error, qint64) {
+            computationRunning_ = false;
+            if (!error.isEmpty()) {
+                updateAvailableActions();
+                setStatus(QStringLiteral("状态：读取失败。%1").arg(error));
+                QMessageBox::warning(this, QStringLiteral("无法读取输入"), error);
+                return;
+            }
+            leftPhaseRegions_ = data.leftRegions; rightPhaseRegions_ = data.rightRegions;
+            leftPhases_ = std::move(data.leftPhases);
+            rightPhases_ = std::move(data.rightPhases);
+            leftImages_ = std::move(data.leftImages);
+            rightImages_ = std::move(data.rightImages);
+            loadedImageCount_ = std::min(data.leftCount, data.rightCount);
+            imagesLoaded_ = true;
+            cameraRois_ = {};
+            selectRoiButton_->setChecked(false);
+            dataDirectoryEdit_->setText(
+                QDir::toNativeSeparators(QDir(rootPath).absolutePath()));
+            dataStatusLabel_->setText(
+                QStringLiteral("每侧共同可用 %1 张，L %2×%3；当前模式需要每侧 %4 张，R %5×%6。")
+                    .arg(loadedImageCount_)
+                    .arg(leftImages_.front().width())
+                    .arg(leftImages_.front().height())
+                    .arg(requiredImageCount()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
+            displayMaps_.clear();
+            clearPhaseMaps(QStringLiteral("图像数据已加载，可框选ROI，再计算对应图像。"));
+            if (data.ignoredLeft || data.ignoredRight) setStatus(QStringLiteral("已忽略多余TIFF：L %1张，R %2张。").arg(data.ignoredLeft).arg(data.ignoredRight));
+            updateModeUi();
+            showSourceImage();
+            updateAvailableActions();
+        });
     return true;
 }
 
-bool DeveloperTestPage::calculationRegion(
-    int cameraSide, QRect* region, QString* errorMessage) const
+struct DeveloperTestPage::RegionInput
 {
-    const auto& source = cameraSide == 0 ? leftImages_ : rightImages_;
-    const QRect manual = cameraRois_[cameraSide].isValid()
-        ? cameraRois_[cameraSide]
-        : QRect(0, 0, source.front().width(), source.front().height());
-    if (phaseInputMode()) {
-        cv::Rect actual; QString error;
-        if (!phase_input::calculationRegion(cameraSide == 0 ? leftPhaseRegions_ : rightPhaseRegions_,
-                loadedImageCount_, dualPhaseMode(), cv::Rect(manual.x(), manual.y(), manual.width(), manual.height()),
-                &actual, &error)) {
-            if (errorMessage) *errorMessage = error;
+    std::array<QImage, 24> images;
+    std::array<cv::Mat, 6> phases;
+    phase_input::Regions phaseRegions;
+    std::array<ThreeFrequencyFourStepDirectionOptions, 2> directions;
+    QRect manual;
+    int cameraSide;
+    int imageCount;
+    bool wrapped;
+    bool dual;
+};
+
+DeveloperTestPage::RegionInput DeveloperTestPage::regionInput(int cameraSide) const
+{
+    RegionInput input;
+    input.cameraSide = cameraSide;
+    input.imageCount = loadedImageCount_;
+    input.wrapped = phaseInputMode();
+    input.dual = dualPhaseMode();
+    input.images = cameraSide == 0 ? leftImages_ : rightImages_;
+    input.phases = cameraSide == 0 ? leftPhases_ : rightPhases_;
+    input.phaseRegions = cameraSide == 0 ? leftPhaseRegions_ : rightPhaseRegions_;
+    input.manual = cameraRois_[cameraSide].isValid() ? cameraRois_[cameraSide] : input.images.front().rect();
+    for (int direction = 0; direction < 2; ++direction) {
+        auto& options = input.directions[direction];
+        options.fringePeriods = fringePeriods(direction);
+        options.enableModulationRegionSelection = modulationRegionCheckBoxes_[direction]->isChecked();
+        options.modulationRegionThreshold = modulationSpinBoxes_[direction]->value();
+        options.minimumComponentRelativeSize = componentRelativeSizeSpinBox_->value() / 100.0;
+        options.rejectInconsistentMiddleFrequencyOrder = middleOrderConsistencyCheckBoxes_[direction]->isChecked();
+        options.enableHeterodyneResidualRejection = residualCheckBoxes_[direction]->isChecked();
+        options.maximumHeterodyneResidualRadians = residualSpinBoxes_[direction]->value();
+    }
+    return input;
+}
+
+bool DeveloperTestPage::calculationRegion(int cameraSide, QRect* region, QString* error) const
+{
+    return selectCalculationRegion(regionInput(cameraSide), region, error);
+}
+
+bool DeveloperTestPage::selectCalculationRegion(const RegionInput& input, QRect* region, QString* error)
+{
+    const cv::Rect manual(input.manual.x(), input.manual.y(), input.manual.width(), input.manual.height());
+    cv::Rect selected;
+    if (input.wrapped) {
+        if (!phase_input::calculationRegion(input.phaseRegions, input.imageCount, input.dual, manual, &selected, error)) {
             return false;
         }
-        *region = QRect(actual.x, actual.y, actual.width, actual.height);
-        return true;
-    }
-    const int directionCount = dualPhaseMode() ? 2 : 1;
-    std::array<ThreeFrequencyFourStepImages::DirectionGroup, 2> images;
-    std::array<ThreeFrequencyFourStepDirectionOptions, 2> options;
-    for (int direction = 0; direction < directionCount; ++direction) {
-        options[direction].enableModulationRegionSelection
-            = modulationRegionCheckBoxes_[direction]->isChecked();
-        options[direction].modulationRegionThreshold
-            = modulationSpinBoxes_[direction]->value();
-        options[direction].minimumComponentRelativeSize = componentRelativeSizeSpinBox_->value() / 100.0;
-        if (!options[direction].enableModulationRegionSelection) {
-            continue;
-        }
-        for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-            for (int step = 0; step < kPhaseStepCount; ++step) {
-                const int index = threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * kImageCountPerDirection
-                    + frequency * kPhaseStepCount + step;
-                images[direction][frequency][step] = copyToOpenCvGrayscale(source[index]);
+    } else {
+        const int directionCount = input.dual ? 2 : 1;
+        std::array<ThreeFrequencyFourStepImages::DirectionGroup, 2> images;
+        for (int direction = 0; direction < directionCount; ++direction) {
+            if (!input.directions[direction].enableModulationRegionSelection) continue;
+            const int group = threeFrequencyFourStepInputGroup(direction, input.dual);
+            for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
+                for (int step = 0; step < kPhaseStepCount; ++step) {
+                    const int index = group * kImageCountPerDirection + frequency * kPhaseStepCount + step;
+                    images[direction][frequency][step] = copyToOpenCvGrayscale(input.images[index]);
+                }
             }
         }
-    }
-    cv::Rect selected;
-    std::string error;
-    if (!modulation_region::selectCalculationRegion(
-            images, cv::Rect(manual.x(), manual.y(), manual.width(), manual.height()),
-            options, directionCount, cameraSide == 0 ? "左相机" : "右相机",
-            &selected, &error)) {
-        if (errorMessage != nullptr) {
-            *errorMessage = QString::fromUtf8(error.c_str());
+        std::string detail;
+        if (!modulation_region::selectCalculationRegion(images, manual, input.directions, directionCount,
+                input.cameraSide == 0 ? "左相机" : "右相机", &selected, &detail)) {
+            if (error) *error = QString::fromUtf8(detail.c_str());
+            return false;
         }
-        return false;
     }
     *region = QRect(selected.x, selected.y, selected.width, selected.height);
     return true;
@@ -1083,126 +1116,101 @@ void DeveloperTestPage::computePhaseMaps()
     updateAvailableActions();
     setStatus(
         QStringLiteral("状态：CUDA 正在解算各频率包裹相位与绝对投影坐标图……"));
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QElapsedTimer timer;
-    timer.start();
+    mapTask_.start<DisplayMap>(this,
+        [backend = reconstructor_.get(), inputs = std::array<RegionInput, 2>{{regionInput(0), regionInput(1)}},
+         cameraSide, sourceDirection, enhancement = phaseEnhancementEditor_->options()]
+        (DisplayMap& display, QString& error) {
+            ThreeFrequencyFourStepImages images;
+            for (int side = 0; side < 2; ++side) {
+                const auto& input = inputs[side];
+                QRect region;
+                if (!selectCalculationRegion(input, &region, &error)) return;
+                (side == 0 ? images.leftRoi : images.rightRoi) = cv::Rect(region.x(), region.y(), region.width(), region.height());
+                auto& camera = side == 0 ? images.left : images.right;
+                const int group = threeFrequencyFourStepInputGroup(sourceDirection, input.dual);
+                for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
+                    if (input.wrapped) {
+                        images.inputKind = ThreeFrequencyInputKind::WrappedPhase;
+                        camera[0][frequency][0] = input.phases[phase_input::index(sourceDirection, frequency, input.imageCount)];
+                    } else {
+                        for (int step = 0; step < kPhaseStepCount; ++step) {
+                            const int index = group * kImageCountPerDirection + frequency * kPhaseStepCount + step;
+                            camera[0][frequency][step] = copyToOpenCvGrayscale(input.images[index]);
+                        }
+                    }
+                }
+            }
+            ThreeFrequencyFourStepOptions options;
+            options.phaseEnhancement = enhancement;
+            options.directions[0] = inputs[0].directions[sourceDirection];
+            options.directions[0].enableModulationRegionSelection = false;
+            options.fringeOrientations[0] = sourceDirection == 0 ? FringeOrientation::Vertical : FringeOrientation::Horizontal;
 
-    ThreeFrequencyFourStepImages images;
-    if (!phaseInputMode()) for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-        for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
-            const int imageIndex = threeFrequencyFourStepInputGroup(sourceDirection, dualPhaseMode()) * kImageCountPerDirection
-                + frequency * kPhaseStepCount + phaseStep;
-            images.left[0][frequency][phaseStep]
-                = copyToOpenCvGrayscale(leftImages_[imageIndex]);
-            images.right[0][frequency][phaseStep]
-                = copyToOpenCvGrayscale(rightImages_[imageIndex]);
-        }
-    }
-    if (phaseInputMode()) {
-        images.inputKind = ThreeFrequencyInputKind::WrappedPhase;
-        for (int f = 0; f < 3; ++f) {
-            const int index = phase_input::index(sourceDirection, f, loadedImageCount_);
-            images.left[0][f][0] = leftPhases_[index]; images.right[0][f][0] = rightPhases_[index];
-        }
-    }
-    std::array<QRect, 2> calculationRois;
-    QString regionError;
-    for (int side = 0; side < 2; ++side) {
-        if (!calculationRegion(side, &calculationRois[side], &regionError)) {
-            QApplication::restoreOverrideCursor();
+            ThreeFrequencyFourStepProjectorCoordinateResult result;
+            std::string detail;
+            if (!backend->computeProjectorCoordinateMaps(images, options, &result, &detail)) {
+                error = QString::fromUtf8(detail.c_str());
+                return;
+            }
+
+            const QString cameraNames[] = {
+                QStringLiteral("左相机 L"), QStringLiteral("右相机 R")
+            };
+            const QString directionNames[] = {
+                QStringLiteral("投影 X"), QStringLiteral("投影 Y")
+            };
+            const QString fileCameraNames[] = {
+                QStringLiteral("left"), QStringLiteral("right")
+            };
+            const QString fileDirectionNames[] = {
+                QStringLiteral("projector_x"), QStringLiteral("projector_y")
+            };
+            const auto& previewImages = inputs[cameraSide].images;
+            const int fullWidth = previewImages.front().width();
+            const int fullHeight = previewImages.front().height();
+            auto& coordinateSource = result.maps[cameraSide][0];
+            const auto& periods = options.directions[0].fringePeriods;
+            const long long combinedPeriod = std::lcm(
+                std::lcm(static_cast<long long>(periods[0]),
+                         static_cast<long long>(periods[1])),
+                static_cast<long long>(periods[2]));
+            constexpr float kTwoPi = 6.28318530717958647692F;
+            const float coordinateToAbsolutePhase
+                = kTwoPi / static_cast<float>(combinedPeriod);
+            for (float& value : coordinateSource.values) {
+                if (std::isfinite(value)) {
+                    value *= coordinateToAbsolutePhase;
+                }
+            }
+            display = makeDisplayMap(
+                QStringLiteral("%1 · %2 · 绝对相位（三频融合，合成周期 %3）")
+                    .arg(cameraNames[cameraSide], directionNames[sourceDirection])
+                    .arg(combinedPeriod),
+                QStringLiteral("%1_%2_absolute_phase")
+                    .arg(fileCameraNames[cameraSide], fileDirectionNames[sourceDirection]),
+                DisplayMapKind::WrappedPhase,
+                QStringLiteral("rad"),
+                cameraSide,
+                fullWidth,
+                fullHeight,
+                coordinateSource.originX,
+                coordinateSource.originY,
+                coordinateSource.width,
+                coordinateSource.height,
+                std::move(coordinateSource.values));
+        },
+        [this](DisplayMap display, const QString& error, qint64 elapsed) {
             computationRunning_ = false;
-            setStatus(QStringLiteral("状态：区域选择失败。%1").arg(regionError));
-            QMessageBox::warning(this, QStringLiteral("区域选择失败"), regionError);
-            updateAvailableActions();
-            return;
-        }
-    }
-    images.leftRoi = cv::Rect(calculationRois[0].x(), calculationRois[0].y(),
-                              calculationRois[0].width(), calculationRois[0].height());
-    images.rightRoi = cv::Rect(calculationRois[1].x(), calculationRois[1].y(),
-                               calculationRois[1].width(), calculationRois[1].height());
-
-    ThreeFrequencyFourStepOptions options;
-    options.matchingMode = ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
-    options.phaseEnhancement = phaseEnhancementEditor_->options();
-    options.directions[0].fringePeriods = fringePeriods(sourceDirection);
-    options.fringeOrientations[0] = sourceDirection == 0
-        ? FringeOrientation::Vertical : FringeOrientation::Horizontal;
-    options.directions[0].rejectInconsistentMiddleFrequencyOrder
-        = middleOrderConsistencyCheckBoxes_[sourceDirection]->isChecked();
-    options.directions[0].enableHeterodyneResidualRejection
-        = residualCheckBoxes_[sourceDirection]->isChecked();
-    options.directions[0].maximumHeterodyneResidualRadians
-        = residualSpinBoxes_[sourceDirection]->value();
-    options.directions[0].enableModulationRegionSelection = false;
-
-    ThreeFrequencyFourStepProjectorCoordinateResult result;
-    std::string errorMessage;
-    const bool succeeded = reconstructor_->computeProjectorCoordinateMaps(
-        images, options, &result, &errorMessage);
-
-    QApplication::restoreOverrideCursor();
-    computationRunning_ = false;
-    if (!succeeded) {
-        const QString message = QString::fromUtf8(errorMessage.c_str());
-        setStatus(
-            QStringLiteral("状态：相位图生成失败。%1").arg(message));
-        QMessageBox::warning(
-            this, QStringLiteral("生成相位图失败"), message);
-        showSourceImage();
-        updateAvailableActions();
-        return;
-    }
-
-    const QString cameraNames[] = {
-        QStringLiteral("左相机 L"), QStringLiteral("右相机 R")
-    };
-    const QString directionNames[] = {
-        QStringLiteral("投影 X"), QStringLiteral("投影 Y")
-    };
-    const QString fileCameraNames[] = {
-        QStringLiteral("left"), QStringLiteral("right")
-    };
-    const QString fileDirectionNames[] = {
-        QStringLiteral("projector_x"), QStringLiteral("projector_y")
-    };
-    const auto& previewImages = cameraSide == 0 ? leftImages_ : rightImages_;
-    const int fullWidth = previewImages.front().width();
-    const int fullHeight = previewImages.front().height();
-    auto& coordinateSource = result.maps[cameraSide][0];
-    const std::array<int, 3> periods = fringePeriods(sourceDirection);
-    const long long combinedPeriod = std::lcm(
-        std::lcm(static_cast<long long>(periods[0]),
-                 static_cast<long long>(periods[1])),
-        static_cast<long long>(periods[2]));
-    constexpr float kTwoPi = 6.28318530717958647692F;
-    const float coordinateToAbsolutePhase
-        = kTwoPi / static_cast<float>(combinedPeriod);
-    for (float& value : coordinateSource.values) {
-        if (std::isfinite(value)) {
-            value *= coordinateToAbsolutePhase;
-        }
-    }
-    const int displayedMapIndex = storeDisplayMap(makeDisplayMap(
-        QStringLiteral("%1 · %2 · 绝对相位（三频融合，合成周期 %3）")
-            .arg(cameraNames[cameraSide], directionNames[sourceDirection])
-            .arg(combinedPeriod),
-        QStringLiteral("%1_%2_absolute_phase")
-            .arg(fileCameraNames[cameraSide], fileDirectionNames[sourceDirection]),
-        DisplayMapKind::WrappedPhase,
-        QStringLiteral("rad"),
-        cameraSide,
-        fullWidth,
-        fullHeight,
-        coordinateSource.originX,
-        coordinateSource.originY,
-        coordinateSource.width,
-        coordinateSource.height,
-        std::move(coordinateSource.values)));
-    setStatus(
-        QStringLiteral("状态：已生成 %1，耗时 %2 ms。")
-            .arg(displayMaps_[displayedMapIndex].name)
-            .arg(timer.elapsed()));
+            if (!error.isEmpty()) {
+                setStatus(QStringLiteral("状态：相位图生成失败。%1").arg(error));
+                showSourceImage();
+                QMessageBox::warning(this, QStringLiteral("生成相位图失败"), error);
+                return;
+            }
+            const QString name = display.name;
+            storeDisplayMap(std::move(display));
+            setStatus(QStringLiteral("状态：已生成 %1，耗时 %2 ms。").arg(name).arg(elapsed));
+        });
 }
 
 void DeveloperTestPage::runAutomaticTuning()
@@ -1237,7 +1245,6 @@ void DeveloperTestPage::runAutomaticTuning()
     const bool dual = dualPhaseMode();
     options.matchingMode = dual ? ThreeFrequencyFourStepMatchingMode::DualPhase : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
     options.subpixelMethod = static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt());
-    options.disparityPlane = disparityPlaneEditor_->options();
     options.epipolarSearchRadiusPixels = epipolarRadiusSpinBox_->value();
     QJsonObject context{{QStringLiteral("data_directory"), QFileInfo(dataDirectoryEdit_->text()).absoluteFilePath()},
         {QStringLiteral("calibration"), QFileInfo(calibration).absoluteFilePath()},
@@ -1247,14 +1254,6 @@ void DeveloperTestPage::runAutomaticTuning()
         {QStringLiteral("created"), QDateTime::currentDateTime().toString(Qt::ISODate)},
         {QStringLiteral("baseline"), hasPhaseEnhancement(config.baselineEnhancement)
             ? QStringLiteral("configured_enhancement") : QStringLiteral("all_enhancement_disabled")}};
-    const auto& joint = options.disparityPlane;
-    context.insert(QStringLiteral("disparity_plane"), QJsonObject{
-        {QStringLiteral("window"), joint.windowSize}, {QStringLiteral("minimum_support"), joint.minimumSupport},
-        {QStringLiteral("spatial_sigma"), joint.spatialSigmaPixels}, {QStringLiteral("interpolation"), int(joint.interpolation)},
-        {QStringLiteral("huber_enabled"), joint.enableHuber}, {QStringLiteral("huber_delta"), joint.huberDelta},
-        {QStringLiteral("scale_x"), joint.residualScale[0]}, {QStringLiteral("scale_y"), joint.residualScale[1]},
-        {QStringLiteral("maximum_iterations"), joint.maximumIterations},
-        {QStringLiteral("maximum_center_offset"), joint.maximumCenterOffsetPixels}});
     const auto& baseline = config.baselineEnhancement;
     QJsonArray baselineOrder;
     for (auto stage : baseline.order) baselineOrder.append(static_cast<int>(stage));
@@ -1292,12 +1291,8 @@ void DeveloperTestPage::runAutomaticTuning()
             {QStringLiteral("heterodyne_rejection"), d.enableHeterodyneResidualRejection},
             {QStringLiteral("heterodyne_limit"), d.maximumHeterodyneResidualRadians},
             {QStringLiteral("search_radius"), options.projectorCoordinateSearchRadiusPixels[direction]}});
-        const int offset = 12 * threeFrequencyFourStepInputGroup(direction, dual);
-        for (int f = 0; f < 3; ++f) for (int s = 0; s < 4; ++s) {
-            images.left[direction][f][s] = copyToOpenCvGrayscale(leftImages_[offset + f * 4 + s]);
-            images.right[direction][f][s] = copyToOpenCvGrayscale(rightImages_[offset + f * 4 + s]);
         }
-    }
+    options.retainMatchDiagnostics = false;
     for (const QRect& r : cameraRois_) rois.append(QJsonArray{r.x(), r.y(), r.width(), r.height()});
     images.leftRoi = cv::Rect(cameraRois_[0].x(), cameraRois_[0].y(), cameraRois_[0].width(), cameraRois_[0].height());
     images.rightRoi = cv::Rect(cameraRois_[1].x(), cameraRois_[1].y(), cameraRois_[1].width(), cameraRois_[1].height());
@@ -1349,8 +1344,10 @@ void DeveloperTestPage::runAutomaticTuning()
     const cv::Size leftSize(leftImages_[0].width(), leftImages_[0].height());
     const cv::Size rightSize(rightImages_[0].width(), rightImages_[0].height());
     auto* worker = QThread::create([this, work, cancellation, images = std::move(images), options, config,
-                                   calibration, leftSize, rightSize, metadata]() {
+                                   left = leftImages_, right = rightImages_, dual, calibration, leftSize, rightSize,
+                                   metadata]() mutable {
         try {
+            copyStereoFrames(images, dual, left, right);
             ThreeFrequencyFourStepReconstructor solver;
             if (solver.buildCoordinateLut(leftSize, rightSize, calibration.toStdString(), &work->result.error)) {
                 work->result = phase_tuning::run(solver, images, options, config, *cancellation,
@@ -1401,8 +1398,8 @@ void DeveloperTestPage::computePointResidual()
     options.matchingMode = dual ? ThreeFrequencyFourStepMatchingMode::DualPhase
                                : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
     options.phaseEnhancement = phaseEnhancementEditor_->options();
+    options.retainMatchDiagnostics = false;
     options.subpixelMethod = static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt());
-    options.disparityPlane = disparityPlaneEditor_->options();
     options.epipolarSearchRadiusPixels = epipolarRadiusSpinBox_->value();
     for (int direction = 0; direction < (dual ? 2 : 1); ++direction) {
         auto& d = options.directions[direction];
@@ -1414,13 +1411,7 @@ void DeveloperTestPage::computePointResidual()
         d.modulationRegionThreshold = modulationSpinBoxes_[direction]->value();
         d.minimumComponentRelativeSize = componentRelativeSizeSpinBox_->value() / 100.0;
         options.projectorCoordinateSearchRadiusPixels[direction] = matchingRadiusSpinBoxes_[direction]->value();
-        const int groupOffset = kImageCountPerDirection * threeFrequencyFourStepInputGroup(direction, dual);
-        if (!phaseInputMode()) for (int frequency = 0; frequency < 3; ++frequency) for (int step = 0; step < 4; ++step) {
-            const int index = groupOffset + frequency * 4 + step;
-            images.left[direction][frequency][step] = copyToOpenCvGrayscale(leftImages_[index]);
-            images.right[direction][frequency][step] = copyToOpenCvGrayscale(rightImages_[index]);
         }
-    }
     if (phaseInputMode()) phase_input::fill(images, leftPhases_, rightPhases_, loadedImageCount_, dual);
     const auto cvRoi = [](const QRect& roi) {
         return roi.isValid() ? cv::Rect(roi.x(), roi.y(), roi.width(), roi.height()) : cv::Rect();
@@ -1441,81 +1432,63 @@ void DeveloperTestPage::computePointResidual()
         .arg(fitOptions.windowSize).arg(fitOptions.minimumNeighbors).arg(fitOptions.spatialSigmaPixels)
         .arg(fitOptions.enableRobustFit ? QString::number(fitOptions.huberFactor) : QStringLiteral("关闭"))
         .arg(colorUpper);
-    if (options.subpixelMethod == SubpixelRefinementMethod::DisparityPlaneJoint)
-        parameterSummary += QStringLiteral(" · 匹配：%1").arg(disparityPlaneEditor_->description());
-    struct WorkResult {
-        PointCloudResidualResult map;
-        std::string error;
-        bool succeeded = false;
-        qint64 elapsed = 0;
+    struct Work {
+        DisplayMap statusMap, residualMap;
+        QString statistics;
+        bool noEvaluation = false;
     };
-    auto work = std::make_shared<WorkResult>();
     computationRunning_ = true;
     selectRoiButton_->setChecked(false);
     setStatus(QStringLiteral("状态：正在按当前参数执行完整重建与二次拟合评价……"));
     updateAvailableActions();
-    auto* worker = QThread::create([images = std::move(images), options, fitOptions,
-                                   calibrationPath, fullWidth, fullHeight, rightSize, work]() {
-        QElapsedTimer timer;
-        timer.start();
-        try {
+    mapTask_.start<Work>(this,
+        [images = std::move(images), options, fitOptions, calibrationPath, fullWidth, fullHeight, rightSize,
+         left = leftImages_, right = rightImages_, dual, colorUpper, parameterSummary](Work& work, QString& error) mutable {
+            if (images.inputKind == ThreeFrequencyInputKind::IntensityFourStep) copyStereoFrames(images, dual, left, right);
             ThreeFrequencyFourStepReconstructor solver;
-            work->succeeded = solver.buildCoordinateLut(cv::Size(fullWidth, fullHeight), rightSize,
-                calibrationPath.toUtf8().toStdString(), &work->error)
-                && solver.computePointCloudResidualMap(images, options, fitOptions, &work->map, &work->error);
-        } catch (const std::exception& exception) {
-            work->error = exception.what();
-        } catch (...) {
-            work->error = "Unknown reconstruction error.";
-        }
-        work->elapsed = timer.elapsed();
-    });
-    pointWorker_ = worker;
-    worker->setParent(this);
-    connect(worker, &QThread::finished, this, [this, work, fullWidth, fullHeight, colorUpper, parameterSummary]() {
-        computationRunning_ = false;
-        if (!work->succeeded) {
-            setStatus(QStringLiteral("状态：点云残差计算失败。%1").arg(QString::fromUtf8(work->error.c_str())));
-            updateAvailableActions();
-            return;
-        }
-        auto& result = work->map;
-        const auto& counts = result.statusCounts;
-        const auto evaluated = counts[static_cast<int>(PointCloudFitStatus::Evaluated)];
-        const double coverage = result.reconstruction.pointCloudCount == 0 ? 0.0
-            : 100.0 * evaluated / result.reconstruction.pointCloudCount;
-        QString statistics = QStringLiteral("三维点 %1 · 已评价 %2（点云覆盖率 %3%）· 无三维点 %4 / 邻点不足 %5 / 退化 %6\n中位数 %7 · P95 %8 · RMS %9 · 最大 %10（T 的单位；仅统计评价成功点）")
-            .arg(qulonglong(result.reconstruction.pointCloudCount)).arg(qulonglong(evaluated)).arg(coverage, 0, 'f', 2)
-            .arg(qulonglong(counts[0])).arg(qulonglong(counts[1])).arg(qulonglong(counts[2]))
-            .arg(result.median, 0, 'g', 6).arg(result.percentile95, 0, 'g', 6)
-            .arg(result.rms, 0, 'g', 6).arg(result.maximum, 0, 'g', 6);
-        const auto& reconstruction = result.reconstruction;
-        if (reconstruction.jointRefinedCount || reconstruction.jointFallbackCount)
-            statistics += QStringLiteral("\n邻域联合成功%1 / 回退%2（支撑不足%3、求解失败%4、验收失败%5）；沿极线回退成功%6")
-                .arg(qulonglong(reconstruction.jointRefinedCount)).arg(qulonglong(reconstruction.jointFallbackCount))
-                .arg(qulonglong(reconstruction.jointSupportFailureCount)).arg(qulonglong(reconstruction.jointSolverFailureCount))
-                .arg(qulonglong(reconstruction.jointAcceptanceFailureCount)).arg(qulonglong(reconstruction.epipolarRefinedCount));
-        std::vector<float> states(result.fitStatus.begin(), result.fitStatus.end());
-        auto statusMap = makeDisplayMap(QStringLiteral("左相机 · 点云二次拟合状态"),
-            QStringLiteral("left_point_cloud_quadratic_status"), DisplayMapKind::PointCloudFitStatus,
-            QStringLiteral("状态码"), 0, fullWidth, fullHeight, result.originX, result.originY,
-            result.width, result.height, std::move(states));
-        statusMap.detail = parameterSummary + QStringLiteral("\n黑=无三维点，黄=邻点不足，紫=退化，绿=评价成功。\n") + statistics;
-        auto residualMap = makeDisplayMap(QStringLiteral("左相机 · 点云二次拟合法向残差"),
-            QStringLiteral("left_point_cloud_quadratic_normal_residual"), DisplayMapKind::PointCloudNormalResidual,
-            QStringLiteral("T 的长度单位"), 0, fullWidth, fullHeight, result.originX, result.originY,
-            result.width, result.height, std::move(result.normalResiduals), colorUpper);
-        residualMap.detail = parameterSummary + QStringLiteral("\n") + statistics;
-        cameraSideCombo_->setCurrentIndex(0);
-        storeDisplayMap(std::move(statusMap));
-        storeDisplayMap(std::move(residualMap));
-        setStatus(QStringLiteral("状态：点云二次拟合评价完成，耗时 %1 ms。%2%3")
-            .arg(work->elapsed).arg(statistics)
-            .arg(evaluated == 0 ? QStringLiteral("\n本次没有可评价点，请检查状态图与匹配参数；零统计值不代表表面平滑。") : QString()));
-        updateAvailableActions();
-    });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-    worker->start();
+            PointCloudResidualResult result;
+            std::string detail;
+            if (!solver.buildCoordinateLut(cv::Size(fullWidth, fullHeight), rightSize, calibrationPath.toUtf8().toStdString(), &detail)
+                || !solver.computePointCloudResidualMap(images, options, fitOptions, &result, &detail)) {
+                error = QString::fromUtf8(detail.c_str());
+                return;
+            }
+            const auto& counts = result.statusCounts;
+            const auto evaluated = counts[static_cast<int>(PointCloudFitStatus::Evaluated)];
+            const double coverage = result.reconstruction.pointCloudCount == 0 ? 0.0
+                : 100.0 * evaluated / result.reconstruction.pointCloudCount;
+            work.statistics = QStringLiteral("三维点 %1 · 已评价 %2（点云覆盖率 %3%）· 无三维点 %4 / 邻点不足 %5 / 退化 %6\n中位数 %7 · P95 %8 · RMS %9 · 最大 %10（T 的单位；仅统计评价成功点）")
+                .arg(qulonglong(result.reconstruction.pointCloudCount)).arg(qulonglong(evaluated)).arg(coverage, 0, 'f', 2)
+                .arg(qulonglong(counts[0])).arg(qulonglong(counts[1])).arg(qulonglong(counts[2]))
+                .arg(result.median, 0, 'g', 6).arg(result.percentile95, 0, 'g', 6)
+                .arg(result.rms, 0, 'g', 6).arg(result.maximum, 0, 'g', 6);
+            std::vector<float> states(result.fitStatus.begin(), result.fitStatus.end());
+            work.statusMap = makeDisplayMap(QStringLiteral("左相机 · 点云二次拟合状态"),
+                QStringLiteral("left_point_cloud_quadratic_status"), DisplayMapKind::PointCloudFitStatus,
+                QStringLiteral("状态码"), 0, fullWidth, fullHeight, result.originX, result.originY,
+                result.width, result.height, std::move(states));
+            work.statusMap.detail = parameterSummary + QStringLiteral("\n黑=无三维点，黄=邻点不足，紫=退化，绿=评价成功。\n") + work.statistics;
+            work.residualMap = makeDisplayMap(QStringLiteral("左相机 · 点云二次拟合法向残差"),
+                QStringLiteral("left_point_cloud_quadratic_normal_residual"), DisplayMapKind::PointCloudNormalResidual,
+                QStringLiteral("T 的长度单位"), 0, fullWidth, fullHeight, result.originX, result.originY,
+                result.width, result.height, std::move(result.normalResiduals), colorUpper);
+            work.residualMap.detail = parameterSummary + QStringLiteral("\n") + work.statistics;
+            work.noEvaluation = evaluated == 0;
+        },
+        [this](Work work, const QString& error, qint64 elapsed) {
+            computationRunning_ = false;
+            if (!error.isEmpty()) {
+                setStatus(QStringLiteral("状态：点云残差计算失败。%1").arg(error));
+                updateAvailableActions();
+                return;
+            }
+            cameraSideCombo_->setCurrentIndex(0);
+            storeDisplayMap(std::move(work.statusMap));
+            storeDisplayMap(std::move(work.residualMap));
+            setStatus(QStringLiteral("状态：点云二次拟合评价完成，耗时 %1 ms。%2%3")
+                .arg(elapsed).arg(work.statistics)
+                .arg(work.noEvaluation ? QStringLiteral("\n本次没有可评价点，请检查状态图与匹配参数；零统计值不代表表面平滑。") : QString()));
+        });
 }
 
 void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
@@ -1536,80 +1509,78 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
     if (diagnosticKind == DiagnosticMapKind::WrappedPhase
         || diagnosticKind == DiagnosticMapKind::CosineComponent
         || diagnosticKind == DiagnosticMapKind::SineComponent) {
-        ThreeFrequencyFourStepImages input;
-        std::array<QRect, 2> rois;
-        QString regionError;
-        for (int side = 0; side < 2; ++side) {
-            if (!calculationRegion(side, &rois[side], &regionError)) {
-                QMessageBox::warning(this, QStringLiteral("区域选择失败"), regionError);
-                return;
-            }
-            auto& camera = side == 0 ? input.left : input.right;
-            const auto& sources = side == 0 ? leftImages_ : rightImages_;
-            if (!phaseInputMode()) for (int direction = 0; direction < (dualPhaseMode() ? 2 : 1); ++direction)
-                for (int f = 0; f < 3; ++f)
-                    for (int step = 0; step < 4; ++step)
-                        camera[direction][f][step] = copyToOpenCvGrayscale(
-                            sources[threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * 12 + f * 4 + step]);
-        }
-        if (phaseInputMode()) phase_input::fill(input, leftPhases_, rightPhases_, loadedImageCount_, dualPhaseMode());
-        input.leftRoi = cv::Rect(rois[0].x(), rois[0].y(), rois[0].width(), rois[0].height());
-        input.rightRoi = cv::Rect(rois[1].x(), rois[1].y(), rois[1].width(), rois[1].height());
-        ThreeFrequencyFourStepOptions options;
-        options.matchingMode = dualPhaseMode() ? ThreeFrequencyFourStepMatchingMode::DualPhase
-                                             : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
-        for (int direction = 0; direction < (dualPhaseMode() ? 2 : 1); ++direction) {
-            options.directions[direction].fringePeriods = fringePeriods(direction);
-            options.directions[direction].rejectInconsistentMiddleFrequencyOrder = middleOrderConsistencyCheckBoxes_[direction]->isChecked();
-            options.directions[direction].enableHeterodyneResidualRejection = residualCheckBoxes_[direction]->isChecked();
-            options.directions[direction].maximumHeterodyneResidualRadians = residualSpinBoxes_[direction]->value();
-            options.directions[direction].enableModulationRegionSelection = false;
-        }
-        options.phaseEnhancement = phaseEnhancementEditor_->options();
-        ThreeFrequencyFourStepProjectorCoordinateResult result;
-        std::string error;
-        computationRunning_ = true;
-        updateAvailableActions();
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        const bool succeeded = reconstructor_->computeProjectorCoordinateMaps(input, options, &result, &error);
-        QApplication::restoreOverrideCursor();
-        computationRunning_ = false;
-        if (!succeeded) {
-            QMessageBox::warning(this, QStringLiteral("相位增强失败"), QString::fromUtf8(error.c_str()));
-            updateAvailableActions();
-            return;
-        }
         const int side = selectedCameraSide(), direction = selectedDirection();
-        const bool wrapped = diagnosticKind == DiagnosticMapKind::WrappedPhase;
-        const bool cosine = diagnosticKind == DiagnosticMapKind::CosineComponent;
-        const QString name = wrapped ? QStringLiteral("包裹相位") : cosine ? QStringLiteral("增强后 C") : QStringLiteral("增强后 S");
-        const QString fileName = wrapped ? QStringLiteral("wrapped_phase") : cosine ? QStringLiteral("cosine_c") : QStringLiteral("sine_s");
-        for (int f = 0; f < 3; ++f) {
-            auto& map = wrapped ? result.wrappedPhaseMaps[side][direction][f]
-                : cosine ? result.cosineComponentMaps[side][direction][f] : result.sineComponentMaps[side][direction][f];
-            DisplayMap display = makeDisplayMap(
-                QStringLiteral("%1相机 · 投影%2 · T%3 · %4（%5）")
-                    .arg(side == 0 ? QStringLiteral("左") : QStringLiteral("右"))
-                    .arg(direction == 0 ? QStringLiteral("X") : QStringLiteral("Y"))
-                    .arg(f + 1).arg(name).arg(phaseEnhancementEditor_->description()),
-                QStringLiteral("%1_projector_%2_t%3_%4")
-                    .arg(side == 0 ? QStringLiteral("left") : QStringLiteral("right"))
-                    .arg(direction == 0 ? QStringLiteral("x") : QStringLiteral("y")).arg(f + 1).arg(fileName),
-                wrapped ? DisplayMapKind::WrappedPhase : DisplayMapKind::SignedScalar,
-                wrapped ? QStringLiteral("rad") : phaseInputMode() ? QStringLiteral("无量纲") : QStringLiteral("灰度级"), side,
-                (side == 0 ? leftImages_ : rightImages_).front().width(),
-                (side == 0 ? leftImages_ : rightImages_).front().height(),
-                map.originX, map.originY, map.width, map.height, std::move(map.values));
-            display.detail = phaseInputMode()
-                ? QStringLiteral("TIFF相位构造C=cosφ、S=sinφ；按界面顺序增强：%1。C/S为无量纲分量，不含原始条纹幅度；全部滤波旁路时保留输入相位原值。")
-                    .arg(phaseEnhancementEditor_->description())
-                : QStringLiteral("完整增强流程：%1；%2")
-                .arg(phaseEnhancementEditor_->description(), wrapped ? QStringLiteral("由增强后C/S合成相位") : QStringLiteral("输出C/S为灰度幅度单位；每个归一化滤波阶段滤后乘回该阶段输入幅度"));
-            storeDisplayMap(std::move(display));
-        }
-        setStatus(QStringLiteral("状态：已生成三频 %1；增强：%2")
-            .arg(name, phaseEnhancementEditor_->description()));
+        const QString enhancementDescription = phaseEnhancementEditor_->description();
+        computationRunning_ = true;
+        selectRoiButton_->setChecked(false);
         updateAvailableActions();
+        setStatus(QStringLiteral("状态：正在解算三频相位分量……"));
+        mapTask_.start<std::vector<DisplayMap>>(this,
+            [backend = reconstructor_.get(), inputs = std::array<RegionInput, 2>{{regionInput(0), regionInput(1)}},
+             enhancement = phaseEnhancementEditor_->options(), enhancementDescription, side, direction, diagnosticKind]
+            (std::vector<DisplayMap>& maps, QString& error) {
+                const bool dual = inputs[0].dual;
+                const bool wrappedInput = inputs[0].wrapped;
+                ThreeFrequencyFourStepImages input;
+                for (int cameraSide = 0; cameraSide < 2; ++cameraSide) {
+                    const auto& source = inputs[cameraSide];
+                    QRect roi;
+                    if (!selectCalculationRegion(source, &roi, &error)) return;
+                    (cameraSide == 0 ? input.leftRoi : input.rightRoi) = cv::Rect(roi.x(), roi.y(), roi.width(), roi.height());
+                    auto& camera = cameraSide == 0 ? input.left : input.right;
+                    if (!wrappedInput) {
+                        for (int d = 0; d < (dual ? 2 : 1); ++d) {
+                            const int group = threeFrequencyFourStepInputGroup(d, dual);
+                            for (int f = 0; f < 3; ++f)
+                                for (int step = 0; step < 4; ++step)
+                                    camera[d][f][step] = copyToOpenCvGrayscale(source.images[group * 12 + f * 4 + step]);
+                        }
+                    }
+                }
+                if (wrappedInput) phase_input::fill(input, inputs[0].phases, inputs[1].phases, inputs[0].imageCount, dual);
+                ThreeFrequencyFourStepOptions options;
+                options.matchingMode = dual ? ThreeFrequencyFourStepMatchingMode::DualPhase
+                                            : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
+                options.directions = inputs[0].directions;
+                for (auto& d : options.directions) d.enableModulationRegionSelection = false;
+                options.phaseEnhancement = enhancement;
+                ThreeFrequencyFourStepProjectorCoordinateResult result;
+                std::string detail;
+                if (!backend->computeProjectorCoordinateMaps(input, options, &result, &detail)) {
+                    error = QString::fromUtf8(detail.c_str());
+                    return;
+                }
+                const bool wrapped = diagnosticKind == DiagnosticMapKind::WrappedPhase;
+                const bool cosine = diagnosticKind == DiagnosticMapKind::CosineComponent;
+                const QString name = wrapped ? QStringLiteral("包裹相位") : cosine ? QStringLiteral("增强后 C") : QStringLiteral("增强后 S");
+                const QString fileName = wrapped ? QStringLiteral("wrapped_phase") : cosine ? QStringLiteral("cosine_c") : QStringLiteral("sine_s");
+                for (int f = 0; f < 3; ++f) {
+                    auto& map = wrapped ? result.wrappedPhaseMaps[side][direction][f]
+                        : cosine ? result.cosineComponentMaps[side][direction][f] : result.sineComponentMaps[side][direction][f];
+                    DisplayMap display = makeDisplayMap(
+                        QStringLiteral("%1相机 · 投影%2 · T%3 · %4（%5）")
+                            .arg(side == 0 ? QStringLiteral("左") : QStringLiteral("右"))
+                            .arg(direction == 0 ? QStringLiteral("X") : QStringLiteral("Y"))
+                            .arg(f + 1).arg(name).arg(enhancementDescription),
+                        QStringLiteral("%1_projector_%2_t%3_%4")
+                            .arg(side == 0 ? QStringLiteral("left") : QStringLiteral("right"))
+                            .arg(direction == 0 ? QStringLiteral("x") : QStringLiteral("y")).arg(f + 1).arg(fileName),
+                        wrapped ? DisplayMapKind::WrappedPhase : DisplayMapKind::SignedScalar,
+                        wrapped ? QStringLiteral("rad") : wrappedInput ? QStringLiteral("无量纲") : QStringLiteral("灰度级"), side,
+                        inputs[side].images.front().width(),
+                        inputs[side].images.front().height(),
+                        map.originX, map.originY, map.width, map.height, std::move(map.values));
+                    display.detail = wrappedInput
+                        ? QStringLiteral("TIFF相位构造C=cosφ、S=sinφ；按界面顺序增强：%1。C/S为无量纲分量，不含原始条纹幅度；全部滤波旁路时保留输入相位原值。")
+                            .arg(enhancementDescription)
+                        : QStringLiteral("完整增强流程：%1；%2")
+                        .arg(enhancementDescription, wrapped ? QStringLiteral("由增强后C/S合成相位") : QStringLiteral("输出C/S为灰度幅度单位；每个归一化滤波阶段滤后乘回该阶段输入幅度"));
+                    maps.push_back(std::move(display));
+                }
+            },
+            [this](std::vector<DisplayMap> maps, const QString& error, qint64 elapsed) {
+                finishDiagnosticMaps(std::move(maps), error, elapsed);
+            });
         return;
     }
 
@@ -1622,16 +1593,6 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
     QRect region = cameraRois_[cameraSide].isValid()
         ? cameraRois_[cameraSide]
         : QRect(0, 0, fullWidth, fullHeight);
-    constexpr float kTwoPi = 6.28318530717958647692F;
-    if (diagnosticKind == DiagnosticMapKind::WrappedPhase) {
-        QString regionError;
-        if (!calculationRegion(cameraSide, &region, &regionError)) {
-            setStatus(QStringLiteral("状态：区域选择失败。%1").arg(regionError));
-            QMessageBox::warning(this, QStringLiteral("区域选择失败"), regionError);
-            return;
-        }
-    }
-
     const QString cameraNames[] = {
         QStringLiteral("左相机 L"), QStringLiteral("右相机 R")
     };
@@ -1691,106 +1652,113 @@ void DeveloperTestPage::computeDiagnosticMap(DiagnosticMapKind diagnosticKind)
     setStatus(
         QStringLiteral("状态：正在分别计算 T1/T2/T3 的 %1……")
             .arg(diagnosticNames[diagnosticIndex]));
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QElapsedTimer timer;
-    timer.start();
-
-    for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
-        const int firstImageIndex = threeFrequencyFourStepInputGroup(direction, dualPhaseMode()) * kImageCountPerDirection
-            + frequency * kPhaseStepCount;
-        std::array<cv::Mat, kPhaseStepCount> sourceImages;
-        for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
-            sourceImages[phaseStep] = copyToOpenCvGrayscale(
-                cameraImages[firstImageIndex + phaseStep]);
-        }
-
-        std::vector<float> values(
-            static_cast<std::size_t>(region.width()) * region.height());
-        const auto intensityAt = [&sourceImages](int phaseStep, int x, int y) {
-            const cv::Mat& image = sourceImages[phaseStep];
-            return image.type() == CV_16UC1
-                ? static_cast<float>(image.at<std::uint16_t>(y, x))
-                : static_cast<float>(image.at<std::uint8_t>(y, x));
-        };
-        for (int localY = 0; localY < region.height(); ++localY) {
-            const int y = region.y() + localY;
-            for (int localX = 0; localX < region.width(); ++localX) {
-                const int x = region.x() + localX;
-                const float intensity1 = intensityAt(0, x, y);
-                const float intensity2 = intensityAt(1, x, y);
-                const float intensity3 = intensityAt(2, x, y);
-                const float intensity4 = intensityAt(3, x, y);
-                const float average = 0.25F * (
-                    intensity1 + intensity2 + intensity3 + intensity4);
-                const float cosine = intensity1 - intensity3;
-                const float sine = intensity4 - intensity2;
-                const float modulation = 0.5F * std::hypot(cosine, sine);
-                const float residual
-                    = (intensity1 + intensity3) - (intensity2 + intensity4);
-                float value = 0.0F;
-                switch (diagnosticKind) {
-                case DiagnosticMapKind::WrappedPhase:
-                    value = std::atan2(sine, cosine);
-                    if (value < 0.0F) {
-                        value += kTwoPi;
-                    }
-                    break;
-                case DiagnosticMapKind::AverageIntensity:
-                    value = average;
-                    break;
-                case DiagnosticMapKind::CosineComponent:
-                    value = cosine;
-                    break;
-                case DiagnosticMapKind::SineComponent:
-                    value = sine;
-                    break;
-                case DiagnosticMapKind::Modulation:
-                case DiagnosticMapKind::ModulationBands:
-                    value = modulation;
-                    break;
-                case DiagnosticMapKind::Residual:
-                    value = residual;
-                    break;
-                case DiagnosticMapKind::NormalizedResidual:
-                    value = average > std::numeric_limits<float>::epsilon()
-                        ? residual / average
-                        : std::numeric_limits<float>::quiet_NaN();
-                    break;
+    const int group = threeFrequencyFourStepInputGroup(direction, dualPhaseMode());
+    const auto periods = fringePeriods(direction);
+    const std::array<double, 2> bandThresholds{{modulationBandThresholdSpinBoxes_[0]->value(),
+                                                modulationBandThresholdSpinBoxes_[1]->value()}};
+    mapTask_.start<std::vector<DisplayMap>>(this,
+        [cameraImages, region, fullWidth, fullHeight, group, periods, bandThresholds, diagnosticKind, displayKind, unit,
+         cameraSide, direction, cameraName = cameraNames[cameraSide], directionName = directionNames[direction],
+         fileCamera = fileCameraNames[cameraSide], fileDirection = fileDirectionNames[direction],
+         diagnosticName = diagnosticNames[diagnosticIndex], diagnosticFile = diagnosticFileNames[diagnosticIndex]]
+        (std::vector<DisplayMap>& maps, QString&) {
+            for (int frequency = 0; frequency < kFrequencyCount; ++frequency) {
+                const int firstImageIndex = group * kImageCountPerDirection
+                    + frequency * kPhaseStepCount;
+                std::array<cv::Mat, kPhaseStepCount> sourceImages;
+                for (int phaseStep = 0; phaseStep < kPhaseStepCount; ++phaseStep) {
+                    sourceImages[phaseStep] = copyToOpenCvGrayscale(
+                        cameraImages[firstImageIndex + phaseStep]);
                 }
-                values[static_cast<std::size_t>(localY) * region.width() + localX]
-                    = value;
+
+                std::vector<float> values(
+                    static_cast<std::size_t>(region.width()) * region.height());
+                const auto intensityAt = [&sourceImages](int phaseStep, int x, int y) {
+                    const cv::Mat& image = sourceImages[phaseStep];
+                    return image.type() == CV_16UC1
+                        ? static_cast<float>(image.at<std::uint16_t>(y, x))
+                        : static_cast<float>(image.at<std::uint8_t>(y, x));
+                };
+                for (int localY = 0; localY < region.height(); ++localY) {
+                    const int y = region.y() + localY;
+                    for (int localX = 0; localX < region.width(); ++localX) {
+                        const int x = region.x() + localX;
+                        const float intensity1 = intensityAt(0, x, y);
+                        const float intensity2 = intensityAt(1, x, y);
+                        const float intensity3 = intensityAt(2, x, y);
+                        const float intensity4 = intensityAt(3, x, y);
+                        const float average = 0.25F * (
+                            intensity1 + intensity2 + intensity3 + intensity4);
+                        const float cosine = intensity1 - intensity3;
+                        const float sine = intensity4 - intensity2;
+                        const float modulation = 0.5F * std::hypot(cosine, sine);
+                        const float residual
+                            = (intensity1 + intensity3) - (intensity2 + intensity4);
+                        float value = 0.0F;
+                        switch (diagnosticKind) {
+                        case DiagnosticMapKind::WrappedPhase:
+                    case DiagnosticMapKind::CosineComponent:
+                    case DiagnosticMapKind::SineComponent:
+                        break; // These maps are computed by the phase solver above.
+                    case DiagnosticMapKind::AverageIntensity:
+                            value = average;
+                            break;
+                        case DiagnosticMapKind::Modulation:
+                        case DiagnosticMapKind::ModulationBands:
+                            value = modulation;
+                            break;
+                        case DiagnosticMapKind::Residual:
+                            value = residual;
+                            break;
+                        case DiagnosticMapKind::NormalizedResidual:
+                            value = average > std::numeric_limits<float>::epsilon()
+                                ? residual / average
+                                : std::numeric_limits<float>::quiet_NaN();
+                            break;
+                        }
+                        values[static_cast<std::size_t>(localY) * region.width() + localX]
+                            = value;
+                    }
+                }
+
+                maps.push_back(makeDisplayMap(
+                    QStringLiteral("%1 · %2 · T%3=%4 · %5")
+                        .arg(cameraName, directionName)
+                        .arg(frequency + 1)
+                        .arg(periods[frequency])
+                        .arg(diagnosticName),
+                    QStringLiteral("%1_%2_t%3_%4")
+                        .arg(fileCamera, fileDirection)
+                        .arg(frequency + 1)
+                        .arg(diagnosticFile),
+                    displayKind,
+                    unit,
+                    cameraSide,
+                    fullWidth,
+                    fullHeight,
+                    region.x(),
+                    region.y(),
+                    region.width(),
+                    region.height(),
+                    std::move(values), 0.0F, bandThresholds));
             }
-        }
+        },
+        [this](std::vector<DisplayMap> maps, const QString& error, qint64 elapsed) {
+            finishDiagnosticMaps(std::move(maps), error, elapsed);
+        });
+}
 
-        storeDisplayMap(makeDisplayMap(
-            QStringLiteral("%1 · %2 · T%3=%4 · %5")
-                .arg(cameraNames[cameraSide], directionNames[direction])
-                .arg(frequency + 1)
-                .arg(fringePeriodSpinBoxes_[direction][frequency]->value())
-                .arg(diagnosticNames[diagnosticIndex]),
-            QStringLiteral("%1_%2_t%3_%4")
-                .arg(fileCameraNames[cameraSide], fileDirectionNames[direction])
-                .arg(frequency + 1)
-                .arg(diagnosticFileNames[diagnosticIndex]),
-            displayKind,
-            unit,
-            cameraSide,
-            fullWidth,
-            fullHeight,
-            region.x(),
-            region.y(),
-            region.width(),
-            region.height(),
-            std::move(values)));
-    }
-
-    QApplication::restoreOverrideCursor();
+void DeveloperTestPage::finishDiagnosticMaps(std::vector<DisplayMap> maps, const QString& error, qint64 elapsed)
+{
     computationRunning_ = false;
-    updateAvailableActions();
-    setStatus(
-        QStringLiteral("状态：已分别生成 T1/T2/T3 的 %1，共 3 张，耗时 %2 ms；可在结果下拉框中切换。")
-            .arg(diagnosticNames[diagnosticIndex])
-            .arg(timer.elapsed()));
+    if (!error.isEmpty()) {
+        setStatus(QStringLiteral("状态：诊断计算失败。%1").arg(error));
+        updateAvailableActions();
+        QMessageBox::warning(this, QStringLiteral("诊断计算失败"), error);
+        return;
+    }
+    for (auto& map : maps) storeDisplayMap(std::move(map));
+    setStatus(QStringLiteral("状态：已生成 %1 张诊断图，耗时 %2 ms。").arg(maps.size()).arg(elapsed));
 }
 
 void DeveloperTestPage::updateModulationBandControls()
@@ -1861,10 +1829,6 @@ void DeveloperTestPage::updateAvailableActions()
     imageList_->setEnabled(imagesLoaded_ && !computationRunning_);
     inputModeButton_->setEnabled(!computationRunning_);
     phaseEnhancementEditor_->setBusy(computationRunning_);
-    disparityPlaneEditor_->setActive(subpixelMethodCombo_->currentData().toInt()
-        == int(SubpixelRefinementMethod::DisparityPlaneJoint));
-    disparityPlaneEditor_->setDual(dualPhaseMode());
-    disparityPlaneEditor_->setBusy(computationRunning_);
     phaseEnhancementEditor_->setWrappedPhaseInput(phaseInputMode());
     phaseEnhancementEditor_->setEnabled(!computationRunning_);
     updateModulationBandControls();
@@ -1882,7 +1846,7 @@ void DeveloperTestPage::updateAvailableActions()
                                          : QStringLiteral("一键调参并导出排名 CSV"));
     automaticTuningButton_->setToolTip(QStringLiteral("需要标定和左右相机手动ROI。搜索配置位于 phaseautotuning.h 头部；固定全局估噪、5层、首层权重1，7/11/15窗口等权评分。只导出参数、排名与评价统计，不保存点云。"));
     matchingRadiusSpinBoxes_[1]->setEnabled(!computationRunning_ && dualPhaseMode());
-    epipolarRadiusSpinBox_->setEnabled(!computationRunning_ && !dualPhaseMode());
+    epipolarRadiusSpinBox_->setEnabled(!computationRunning_);
     pointHuberFactorSpinBox_->setEnabled(!computationRunning_ && pointRobustCheckBox_->isChecked());
     selectDataDirectoryButton_->setEnabled(!computationRunning_);
     calibrationEdit_->setEnabled(!computationRunning_);
@@ -2532,7 +2496,7 @@ DeveloperTestPage::DisplayMap DeveloperTestPage::makeDisplayMap(
     int originY,
     int regionWidth,
     int regionHeight,
-    std::vector<float> values, float displayUpperBound) const
+    std::vector<float> values, float displayUpperBound, std::array<double, 2> modulationThresholds)
 {
     DisplayMap map;
     map.name = name;
@@ -2595,8 +2559,7 @@ DeveloperTestPage::DisplayMap DeveloperTestPage::makeDisplayMap(
     }
 
     if (kind == DisplayMapKind::ModulationBands) {
-        map.modulationBandThresholds = {{modulationBandThresholdSpinBoxes_[0]->value(),
-                                         modulationBandThresholdSpinBoxes_[1]->value()}};
+        map.modulationBandThresholds = modulationThresholds;
         map.preview = QImage(fullWidth, fullHeight, QImage::Format_RGB32);
         map.preview.fill(Qt::black);
         for (int y = 0; y < fullHeight; ++y) {

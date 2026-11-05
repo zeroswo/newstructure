@@ -122,6 +122,35 @@ int main(int argc, char** argv) {
         require(!bm->isEnabled() && !control<QPushButton>(editor,"phaseStageDown")->isEnabled() && !bands->isEnabled(), "busy pipeline mutable");
         editor.setBusy(false);
         std::string error; require(validatePhaseEnhancement(editor.options(), &error), error.c_str());
+        // The wavelet stage has exactly one selected method; both sets of values survive switching.
+        auto* method=control<QComboBox>(editor,"phaseWaveletMethod");
+        control<QDoubleSpinBox>(editor,"phaseSwtStrength")->setValue(2.3);
+        method->setCurrentIndex(1);
+        require(hasActiveDtcwt(editor.options()) && !hasActiveSwt(editor.options()),"wavelet methods not exclusive");
+        require(editor.options().dtcwt.levels==5,"DTCWT default levels");
+        control<QSpinBox>(editor,"phaseDtcwtLevels")->setValue(6);
+        control<QComboBox>(editor,"phaseDtcwtFilterBank")->setCurrentIndex(1);
+        control<QDoubleSpinBox>(editor,"phaseDtcwtStrength")->setValue(3.125);
+        control<QDoubleSpinBox>(editor,"phaseDtcwtWeight6")->setValue(.123456);
+        control<QCheckBox>(editor,"phaseDtcwtAutomaticNoise")->setChecked(false);
+        control<QDoubleSpinBox>(editor,"phaseDtcwtNoiseSigma")->setValue(.023456);
+        require(control<QDoubleSpinBox>(editor,"phaseDtcwtNoiseSigma")->isEnabled()
+            && !control<QDoubleSpinBox>(editor,"phaseDtcwtNoiseFloor")->isEnabled(),"DTCWT noise controls");
+        auto d=editor.options().dtcwt;
+        require(d.levels==6 && d.filterBank==DtcwtFilterBank::NearSymA_QshiftB && d.strength==3.125
+            && d.layerWeights[5]==.123456 && d.noiseSigma==.023456,"DTCWT options propagation");
+        method->setCurrentIndex(0);
+        require(hasActiveSwt(editor.options())&&!hasActiveDtcwt(editor.options())&&editor.options().swtStrength==2.3,"SWT selection lost");
+        method->setCurrentIndex(1);require(editor.options().dtcwt.strength==3.125,"DTCWT selection lost");
+        auto* dtSource=control<QComboBox>(editor,"phaseDtcwtInputSource");dtSource->setCurrentIndex(0);
+        editor.setWrappedPhaseInput(true);
+        require(!dtSource->isEnabled()&&editor.options().dtcwt.inputSource==SwtInputSource::NormalizedComponents,"DTCWT TIFF source");
+        editor.setWrappedPhaseInput(false);require(dtSource->currentIndex()==0,"DTCWT source restore");
+        editor.setBusy(true);require(!method->isEnabled()&&!control<QSpinBox>(editor,"phaseDtcwtLevels")->isEnabled(),"DTCWT busy");
+        editor.setBusy(false);
+        require(editor.description().contains(QStringLiteral("DTCWT")),"DTCWT summary missing");
+        control<QPushButton>(editor,"phaseStageSelect0")->click();
+        require(validatePhaseEnhancement(editor.options(), &error), error.c_str());
         editor.resize(600, editor.sizeHint().height()); editor.show(); app.processEvents();
         editor.grab().save(QString::fromLocal8Bit(argv[1]));
         QFont large = editor.font(); large.setPointSizeF(large.pointSizeF() * 1.5); editor.setFont(large);

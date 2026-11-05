@@ -247,6 +247,7 @@ int main() {
             testDegeneration(workspace, stream); std::cout << "PASS zero/nonfinite input fallback\n";
             testComplexFilters(stream);
             testPipelinePermutations(stream);
+            testPipelinePermutations(stream, true);
             testPipelineOrder(stream); std::cout << "PASS single/joint SWT -> TV -> atan2 order\n";
         }
         cudaRequire(cudaStreamDestroy(stream)); return 0;

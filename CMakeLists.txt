@@ -35,7 +35,7 @@ find_package(Qt5 5.15 REQUIRED COMPONENTS Core Gui Widgets)
 
 set(OpenCV_DIR "D:/opencv/install/x64/vc17/lib" CACHE PATH
     "Directory containing OpenCVConfig.cmake")
-find_package(OpenCV 4.10 REQUIRED COMPONENTS core calib3d imgcodecs)
+find_package(OpenCV 4.10 REQUIRED COMPONENTS core calib3d imgcodecs imgproc)
 find_package(CUDAToolkit 12.4 REQUIRED)
 
 # PCL/VTK is used by the point-cloud viewer. Keep the dependency root configurable,

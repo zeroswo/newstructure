@@ -1,6 +1,35 @@
 #ifndef EPIPOLARPLANEREFINEMENT_CUH
 #define EPIPOLARPLANEREFINEMENT_CUH
 
+__device__ bool acceptEpipolarRefinedCoordinate(
+    const float* firstRight, const float* secondRight,
+    const float* rectifiedX, const float* rectifiedY,
+    ImageRegion region, int lutWidth, int lutHeight, int cx, int cy, bool dual,
+    double leftFirst, double leftSecond, double firstCenter, double secondCenter,
+    double firstRadius, double secondRadius, double dx, double dy,
+    float* acceptedX, float* acceptedCost)
+{
+    if (!isfinite(dx) || !isfinite(dy) || fabs(dx) > 1.0 || fabs(dy) > 1.0) return false;
+    const double x = cx + dx, y = cy + dy;
+    const double originalX = region.x + x, originalY = region.y + y;
+    const double first = bilinearImageValue(firstRight, x, y, region.width, region.height);
+    const double second = dual
+        ? bilinearImageValue(secondRight, x, y, region.width, region.height)
+        : bilinearImageValue(rectifiedY, originalX, originalY, lutWidth, lutHeight);
+    const float rightX = bilinearImageValue(rectifiedX, originalX, originalY, lutWidth, lutHeight);
+    if (!isfinite(first) || !isfinite(second) || !isfinite(rightX)) return false;
+    const double e0 = fabs(leftFirst - first), e1 = fabs(leftSecond - second);
+    if (e0 > firstRadius || e1 > secondRadius) return false;
+    const double cost = (e0 / firstRadius) * (e0 / firstRadius)
+        + (e1 / secondRadius) * (e1 / secondRadius);
+    const double c0 = (leftFirst - firstCenter) / firstRadius;
+    const double c1 = (leftSecond - secondCenter) / secondRadius;
+    if (cost > c0 * c0 + c1 * c1) return false;
+    *acceptedX = rightX;
+    *acceptedCost = dual ? static_cast<float>(sqrt(cost)) : static_cast<float>(e0 / firstRadius);
+    return true;
+}
+
 // Fit in original right-camera pixels, then evaluate on the calibrated epipolar
 // curve raw(s, leftRectifiedY). Single phase solves U_R(s)-U_L=0; dual phase
 // minimizes normalized U/V residuals with one scalar Gauss-Newton update.
@@ -82,7 +111,7 @@ __device__ bool tryEpipolarPlaneRefinement(
     if (!isfinite(actualRectifiedY) || !isfinite(actualRectifiedX)
         || fabs(actualRectifiedY - leftRectifiedY) > 1.0e-3
         || fabs(actualRectifiedX - sx) > 1.0e-3) return false;
-    if (!acceptRightRefinedCoordinate(firstRight, secondRight, rectifiedX, rectifiedY,
+    if (!acceptEpipolarRefinedCoordinate(firstRight, secondRight, rectifiedX, rectifiedY,
             region, lutWidth, lutHeight, cx, cy, dual, leftFirst, leftSecond,
             firstCenter, secondCenter, firstRadius, secondRadius, dx, dy, acceptedX, acceptedCost)) return false;
     // Q triangulation uses the scalar solved in rectified coordinates directly.

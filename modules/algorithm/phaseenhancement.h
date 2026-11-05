@@ -20,6 +20,25 @@ constexpr double kMaximumTvStep = 0.35;
 enum class FringeOrientation { Vertical, Horizontal };
 enum class SwtNoiseEstimation { Global = 0, SlidingWindow = 1 };
 enum class SwtInputSource { RawComponents = 0, NormalizedComponents = 1 };
+enum class WaveletMethod { Swt = 0, Dtcwt = 1 };
+enum class DtcwtFilterBank { NearSymA_QshiftA = 0, NearSymA_QshiftB = 1 };
+constexpr int kMaximumDtcwtLevels = 6;
+struct DtcwtOptions
+{
+    int levels = 5;
+    SwtInputSource inputSource = SwtInputSource::NormalizedComponents;
+    DtcwtFilterBank filterBank = DtcwtFilterBank::NearSymA_QshiftA;
+    double strength = 1.5;
+    bool automaticNoise = true;
+    // Sigma is in the wavelet coefficient domain, per real component.
+    double noiseSigma = 0.03, noiseFloor = 0.0;
+    std::array<double, kMaximumDtcwtLevels> layerWeights{{1, .5, .25, .125, .0625, .03125}};
+};
+inline const char* dtcwtFilterBankName(DtcwtFilterBank bank)
+{
+    return bank == DtcwtFilterBank::NearSymA_QshiftA ? "near_sym_a / qshift_a"
+        : bank == DtcwtFilterBank::NearSymA_QshiftB ? "near_sym_a / qshift_b" : "unknown";
+}
 enum class TvInputSource { RawComponents = 0, NormalizedComponents = 1 };
 enum class ComplexInputSource { RawComponents = 0, NormalizedComponents = 1 };
 enum class PhaseEnhancementStage { Swt = 0, Tv = 1, Bm3d = 2, Wff = 3 };
@@ -108,7 +127,9 @@ struct PhaseEnhancementOptions
     // Every enabled stage consumes the previous stage's C/S; recover phase once.
     std::array<PhaseEnhancementStage, 4> order{{PhaseEnhancementStage::Swt,
         PhaseEnhancementStage::Tv, PhaseEnhancementStage::Bm3d, PhaseEnhancementStage::Wff}};
-    bool enableSwt = false;
+    bool enableSwt = false; // Legacy name: enables the mutually exclusive wavelet stage.
+    WaveletMethod waveletMethod = WaveletMethod::Swt;
+    DtcwtOptions dtcwt;
     bool swtJointFrequencies = false; // Shared noise-whitened shrinkage of three C/S pairs.
     int swtLevels = 3;
     SwtInputSource swtInputSource = SwtInputSource::RawComponents;
@@ -144,13 +165,20 @@ inline bool hasPhaseEnhancement(const PhaseEnhancementOptions& options)
 
 inline bool hasActiveSwt(const PhaseEnhancementOptions& options)
 {
-    if (!options.enableSwt || options.swtStrength <= 0) return false;
+    if (!options.enableSwt || options.waveletMethod != WaveletMethod::Swt || options.swtStrength <= 0) return false;
     for (int j = 0; j < options.swtLevels && j < kMaximumSwtLevels; ++j)
         if (options.swtLayerWeights[j] > 0) return true;
     return false;
 }
 inline bool hasActiveBm3d(const PhaseEnhancementOptions& options)
 { return options.enableBm3d && (options.bm3d.automaticNoise || options.bm3d.noiseSigma > 0); }
+inline bool hasActiveDtcwt(const PhaseEnhancementOptions& options)
+{
+    if (!options.enableSwt || options.waveletMethod != WaveletMethod::Dtcwt || options.dtcwt.strength <= 0) return false;
+    for (int j = 0; j < options.dtcwt.levels && j < kMaximumDtcwtLevels; ++j)
+        if (options.dtcwt.layerWeights[j] > 0) return true;
+    return false;
+}
 inline bool hasActiveWff(const PhaseEnhancementOptions& options)
 { return options.enableWff && (options.wff.restrictFrequencies || (options.wff.thresholdFactor > 0
     && (options.wff.automaticNoise || options.wff.noiseSigma > 0))); }
@@ -169,7 +197,24 @@ inline bool validatePhaseEnhancement(const PhaseEnhancementOptions& options,
             return fail("Enhancement order must contain SWT, TV, BM3D and WFF exactly once.");
         stageMask |= 1U << index;
     }
-    if (options.enableSwt) {
+    if (options.waveletMethod != WaveletMethod::Swt && options.waveletMethod != WaveletMethod::Dtcwt)
+        return fail("Unsupported wavelet method.");
+    if (options.enableSwt && options.waveletMethod == WaveletMethod::Dtcwt) {
+        const auto& d = options.dtcwt;
+        if (d.inputSource != SwtInputSource::RawComponents && d.inputSource != SwtInputSource::NormalizedComponents)
+            return fail("Unsupported DTCWT input source.");
+        if (d.filterBank != DtcwtFilterBank::NearSymA_QshiftA && d.filterBank != DtcwtFilterBank::NearSymA_QshiftB)
+            return fail("Unsupported DTCWT filter bank.");
+        if (d.levels < 1 || d.levels > kMaximumDtcwtLevels || !std::isfinite(d.strength)
+            || d.strength < 0 || d.strength > kMaximumSwtThresholdMultiplier)
+            return fail("DTCWT levels must be in [1,6], strength in [0,10000].");
+        for (double v : {d.noiseSigma, d.noiseFloor})
+            if (!std::isfinite(v) || v < 0 || v > 10000) return fail("Invalid DTCWT coefficient noise sigma.");
+        for (int j = 0; j < d.levels; ++j)
+            if (!std::isfinite(d.layerWeights[j]) || d.layerWeights[j] < 0 || d.layerWeights[j] > kMaximumSwtLayerWeight)
+                return fail("DTCWT layer weights must be finite and in [0,100].");
+    }
+    if (options.enableSwt && options.waveletMethod == WaveletMethod::Swt) {
         if (options.swtInputSource != SwtInputSource::RawComponents
             && options.swtInputSource != SwtInputSource::NormalizedComponents)
             return fail("Unsupported SWT C/S input source.");
