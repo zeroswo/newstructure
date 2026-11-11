@@ -1,0 +1,24 @@
+{
+  "cmake.cmakePath": "D:/cmake/bin/cmake.exe",
+  "cmake.useCMakePresets": "never",
+  "cmake.generator": "Ninja",
+  "cmake.buildDirectory": "${workspaceFolder}/build/vscode/${buildType}",
+  "cmake.configureOnOpen": false,
+  "cmake.configureSettings": {
+    "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+    "CMAKE_CUDA_ARCHITECTURES": "89"
+  },
+  "cmake.parallelJobs": 2,
+  "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+  "cmake.debugConfig": {
+    "type": "cppvsdbg",
+    "cwd": "${command:cmake.launchTargetDirectory}",
+    "stopAtEntry": false,
+    "externalConsole": false
+  },
+  "files.watcherExclude": {
+    "**/build/**": true,
+    "**/build-*/**": true,
+    "**/.git/objects/**": true
+  }
+}

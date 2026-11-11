@@ -1,0 +1,24 @@
+[
+  {
+    "name": "Local Qt 5.15.2 - MSVC 14.44 x64 - CUDA 12.4",
+    "compilers": {
+      "C": "D:/visualstudio/project/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe",
+      "CXX": "D:/visualstudio/project/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"
+    },
+    "environmentSetupScript": "${workspaceFolder}/.vscode/msvc-qt-env.cmd",
+    "preferredGenerator": {
+      "name": "Ninja"
+    },
+    "cmakeSettings": {
+      "CMAKE_PREFIX_PATH": "D:/QT/5.15.2/msvc2019_64",
+      "Qt5_DIR": "D:/QT/5.15.2/msvc2019_64/lib/cmake/Qt5",
+      "CMAKE_MAKE_PROGRAM": "D:/visualstudio/project/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe",
+      "CMAKE_CUDA_COMPILER": "D:/cudaprogram/bin/nvcc.exe",
+      "CUDAToolkit_ROOT": "D:/cudaprogram",
+      "OpenCV_DIR": "D:/opencv/install/x64/vc17/lib",
+      "PCL_DIR": "D:/src/vcpkg/installed/x64-windows/share/pcl",
+      "CMAKE_CUDA_FLAGS_INIT": "--use-local-env",
+      "CMAKE_POLICY_DEFAULT_CMP0146": "OLD"
+    }
+  }
+]
