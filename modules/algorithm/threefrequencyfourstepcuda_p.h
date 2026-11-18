@@ -28,6 +28,15 @@ struct CameraIntrinsics
     double skew = 0.0;
 };
 
+/** @brief 透玻璃折射参数：单层平板、两侧同介质。 */
+struct GlassModel
+{
+    bool enabled = false;
+    double eta = 1.0;          ///< 1 / 玻璃折射率（相对空气）。
+    double thickness = 0.0;    ///< 与标定平移向量 T 同单位。
+    std::array<std::array<double, 3>, 2> normal{}; ///< 各相机坐标系，指向物方。
+};
+
 struct Calibration
 {
     std::array<CameraIntrinsics, 2> intrinsics{};
@@ -38,6 +47,11 @@ struct Calibration
     double rectifiedFocalLengthX = 0.0;
     double rectifiedFocalLengthY = 0.0;
     double focalLengthTimesBaseline = 0.0;
+    /** 折射三角化需要的双目外参与左矫正旋转，约定 X_R = R·X_L + T。 */
+    GlassModel glass;
+    std::array<double, 9> stereoRotationTranspose{};
+    std::array<double, 3> stereoTranslation{};
+    std::array<double, 9> leftRectificationRotation{};
 };
 
 /** @brief 某侧实际上传到GPU的原图矩形。 */
@@ -53,6 +67,11 @@ struct MatchParameters
 {
     bool useDualPhase = false;
     bool useWrappedPhases = false;
+    /**
+     * 折射模式：哈希网格第二轴改用投影 Y，匹配只比较两个投影坐标；随后用折射
+     * 光线求交三角化。要求 useDualPhase。
+     */
+    bool useGlassRefraction = false;
     std::array<std::array<int, 3>, 2> fringePeriods{{
         {{24, 26, 28}}, {{24, 26, 28}}
     }};
@@ -130,6 +149,8 @@ bool buildCoordinateLut(Context* context,
                         std::string* errorMessage);
 
 bool isCoordinateLutReady(const Context* context, int width, int height);
+/** @return 当前坐标 LUT 是否由含 Glass 折射组的标定建立。 */
+bool hasGlassRefraction(const Context* context);
 void clearCoordinateLut(Context* context);
 
 /**

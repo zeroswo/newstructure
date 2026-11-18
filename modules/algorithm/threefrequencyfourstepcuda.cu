@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cufft.h>
 #include "rectifiedraymapping.h"
+#include "glassrefraction.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -33,6 +34,12 @@ std::mutex geometryExecutionMutex;
 constexpr float kTwoPiFloat = 6.28318530717958647692F;
 // 深度单位与标定平移向量T一致；当前离线重建仅保留两米范围内的点。
 constexpr double kMaximumReconstructionDepth = 2000.0;
+/**
+ * 折射三角化的几何一致性门限：两条出射光线的最短距离与物距之比。
+ * 2e-4 在当前标定下约等于 1.5 投影像素，用来剔除相位偶然相同但几何上
+ * 不成立的配对（匹配阶段已不使用极线约束）。
+ */
+constexpr double kMaximumRayDistanceRatio = 2.0e-4;
 
 struct HeterodyneParameters
 {
@@ -221,6 +228,20 @@ struct DeviceCameraModel : RectifiedRayMapping
 
 __constant__ DeviceCameraModel g_cameraModels[kCameraCount];
 __constant__ double g_reprojectionQ[16];
+
+/** 折射三角化常量：各相机平板法向、折射率比与厚度，以及双目外参。 */
+struct GlassDeviceModel
+{
+    double normal[kCameraCount][3];
+    double eta;
+    double thickness;
+    bool enabled;
+};
+
+__constant__ GlassDeviceModel g_glassModel;
+__constant__ double g_stereoRotationTranspose[9];
+__constant__ double g_stereoTranslation[3];
+__constant__ double g_leftRectificationRotation[9];
 
 struct GridParameters
 {
@@ -746,7 +767,28 @@ __device__ float bilinearImageValue(const float* values,
     return static_cast<float>(interpolated);
 }
 
+/**
+ * 右图像的第二个网格坐标。极线模式用矫正 Y；折射模式换成投影 Y，
+ * 使网格完全由两个投影坐标构成，几何量不参与匹配。
+ */
+template<bool ProjectorSecondAxis>
+__device__ float gridSecondCoordinate(const float* secondCoordinateRight,
+                                      const float* rectifiedYRightLut,
+                                      std::size_t pixel,
+                                      ImageRegion rightRegion,
+                                      int lutWidth)
+{
+    if constexpr (ProjectorSecondAxis) {
+        return secondCoordinateRight != nullptr ? secondCoordinateRight[pixel]
+                                                : nanf("");
+    } else {
+        return rectifiedYRightLut[coordinateLutIndex(pixel, rightRegion, lutWidth)];
+    }
+}
+
+template<bool ProjectorSecondAxis>
 __global__ void countRightGridKernel(const float* firstCoordinateRight,
+                                     const float* secondCoordinateRight,
                                      const float* rectifiedYRightLut,
                                      const std::uint8_t* validMaskRight,
                                      std::size_t pixelCount,
@@ -761,7 +803,8 @@ __global__ void countRightGridKernel(const float* firstCoordinateRight,
         || !isfinite(firstCoordinateRight[pixel])) {
         return;
     }
-    const float secondCoordinate = rectifiedYRightLut[coordinateLutIndex(pixel, rightRegion, lutWidth)];
+    const float secondCoordinate = gridSecondCoordinate<ProjectorSecondAxis>(
+        secondCoordinateRight, rectifiedYRightLut, pixel, rightRegion, lutWidth);
     if (!isfinite(secondCoordinate)) {
         return;
     }
@@ -770,7 +813,9 @@ __global__ void countRightGridKernel(const float* firstCoordinateRight,
     atomicAdd(&cellCounts[key], 1U);
 }
 
+template<bool ProjectorSecondAxis>
 __global__ void scatterRightGridKernel(const float* firstCoordinateRight,
+                                       const float* secondCoordinateRight,
                                        const float* rectifiedYRightLut,
                                        const std::uint8_t* validMaskRight,
                                        std::size_t pixelCount,
@@ -786,7 +831,8 @@ __global__ void scatterRightGridKernel(const float* firstCoordinateRight,
         || !isfinite(firstCoordinateRight[pixel])) {
         return;
     }
-    const float secondCoordinate = rectifiedYRightLut[coordinateLutIndex(pixel, rightRegion, lutWidth)];
+    const float secondCoordinate = gridSecondCoordinate<ProjectorSecondAxis>(
+        secondCoordinateRight, rectifiedYRightLut, pixel, rightRegion, lutWidth);
     if (!isfinite(secondCoordinate)) {
         return;
     }
@@ -816,6 +862,11 @@ __device__ std::uint32_t reserveCompactedIndices(std::uint32_t* count)
     return group.shfl(first, 0) + group.thread_rank();
 }
 
+/**
+ * 左图到右图的粗匹配。Refraction=true 时网格与门限都只用两个投影坐标
+ * (uₚ, vₚ)，不再出现矫正 Y；否则保持原有的相位—极线语义。
+ */
+template<bool Refraction>
 __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
                                        const float* firstCoordinateRight,
                                        const float* secondCoordinateLeft,
@@ -853,9 +904,15 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
     }
 
     const float leftFirstCoordinate = firstCoordinateLeft[leftPixel];
-    const float leftRectifiedY = rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)];
-    const float leftSecondCoordinate = useDualPhase ? secondCoordinateLeft[leftPixel] : leftRectifiedY;
-    if (!isfinite(leftRectifiedY) || !isfinite(leftSecondCoordinate)) {
+    // 极线模式第二坐标是矫正 Y；折射模式换成投影 Y，整个匹配过程不含几何量。
+    const float leftRectifiedY = Refraction
+        ? 0.0F
+        : rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)];
+    const float leftSecondCoordinate = Refraction
+        ? secondCoordinateLeft[leftPixel]
+        : (useDualPhase ? secondCoordinateLeft[leftPixel] : leftRectifiedY);
+    if (!isfinite(leftSecondCoordinate)
+        || (!Refraction && !isfinite(leftRectifiedY))) {
         matchedRightIndex[leftPixel] = -1;
         if (matchedCost) matchedCost[leftPixel] = FLT_MAX;
         return;
@@ -863,9 +920,11 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
     const int centerFirstBin = static_cast<int>(floor(
         (static_cast<double>(leftFirstCoordinate) - grid.firstMinimum)
         / grid.firstBinSize));
+    const double centerSecondValue = Refraction
+        ? static_cast<double>(leftSecondCoordinate)
+        : static_cast<double>(leftRectifiedY);
     const int centerSecondBin = static_cast<int>(floor(
-        (static_cast<double>(leftRectifiedY) - grid.secondMinimum)
-        / grid.secondBinSize));
+        (centerSecondValue - grid.secondMinimum) / grid.secondBinSize));
 
     double bestScoreSquared = DBL_MAX;
     std::int32_t bestRightIndex = -1;
@@ -896,14 +955,24 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
                 double scoreSquared = normalizedFirstError * normalizedFirstError;
                 if (scoreSquared > bestScoreSquared) continue;
 
-                const float rightRectifiedY = rectifiedYRightLut[coordinateLutIndex(rightPixel, rightRegion, lutWidth)];
-                if (fabs(static_cast<double>(leftRectifiedY) - rightRectifiedY) > maximumEpipolarError) continue;
-                if (useDualPhase) {
+                if constexpr (Refraction) {
                     const double secondError = fabs(static_cast<double>(leftSecondCoordinate)
                                                     - secondCoordinateRight[rightPixel]);
-                    if (secondError > maximumSecondCoordinateError) continue;
-                    const double normalizedSecondError = secondError / maximumSecondCoordinateError;
+                    if (!isfinite(secondError)
+                        || secondError > maximumSecondCoordinateError) continue;
+                    const double normalizedSecondError
+                        = secondError / maximumSecondCoordinateError;
                     scoreSquared += normalizedSecondError * normalizedSecondError;
+                } else {
+                    const float rightRectifiedY = rectifiedYRightLut[coordinateLutIndex(rightPixel, rightRegion, lutWidth)];
+                    if (fabs(static_cast<double>(leftRectifiedY) - rightRectifiedY) > maximumEpipolarError) continue;
+                    if (useDualPhase) {
+                        const double secondError = fabs(static_cast<double>(leftSecondCoordinate)
+                                                        - secondCoordinateRight[rightPixel]);
+                        if (secondError > maximumSecondCoordinateError) continue;
+                        const double normalizedSecondError = secondError / maximumSecondCoordinateError;
+                        scoreSquared += normalizedSecondError * normalizedSecondError;
+                    }
                 }
                 if (scoreSquared < bestScoreSquared
                     || (scoreSquared == bestScoreSquared
@@ -935,6 +1004,7 @@ __global__ void matchLeftToRightKernel(const float* firstCoordinateLeft,
  * 任一保护条件失败时保留整数候选的矫正X坐标，使亚像素细化不会降低原有点云
  * 有效率。成功时同时把matchCost更新为细化后的模式对应代价。
  */
+template<bool Refraction>
 __global__ void refineMatchedRightCoordinateKernel(
     const float* firstCoordinateLeft,
     const float* firstCoordinateRight,
@@ -957,6 +1027,8 @@ __global__ void refineMatchedRightCoordinateKernel(
     double maximumEpipolarError,
     float* matchedCost,
     float* refinedRightRectifiedX,
+    float* refinedRightOriginalX,
+    float* refinedRightOriginalY,
     std::uint32_t* subpixelRefinedCount)
 {
     const std::size_t leftPixel = static_cast<std::size_t>(blockIdx.x)
@@ -968,6 +1040,8 @@ __global__ void refineMatchedRightCoordinateKernel(
     const std::int32_t rightPixelSigned = matchedRightIndex[leftPixel];
     if (rightPixelSigned < 0) {
         refinedRightRectifiedX[leftPixel] = nanf("");
+        if (refinedRightOriginalX != nullptr) refinedRightOriginalX[leftPixel] = nanf("");
+        if (refinedRightOriginalY != nullptr) refinedRightOriginalY[leftPixel] = nanf("");
         return;
     }
 
@@ -981,6 +1055,13 @@ __global__ void refineMatchedRightCoordinateKernel(
         rightPixel % static_cast<std::size_t>(rightRegion.width));
     const int centerY = static_cast<int>(
         rightPixel / static_cast<std::size_t>(rightRegion.width));
+    // 折射三角化按原图坐标取右图光线，因此整点候选也先写入。
+    if (refinedRightOriginalX != nullptr) {
+        refinedRightOriginalX[leftPixel] = static_cast<float>(rightRegion.x + centerX);
+    }
+    if (refinedRightOriginalY != nullptr) {
+        refinedRightOriginalY[leftPixel] = static_cast<float>(rightRegion.y + centerY);
+    }
     if (centerX <= 0 || centerX >= rightRegion.width - 1
         || centerY <= 0 || centerY >= rightRegion.height - 1) {
         return;
@@ -1102,11 +1183,14 @@ __global__ void refineMatchedRightCoordinateKernel(
         return;
     }
 
-    if (useDualPhase) {
-        const float refinedY = bilinearImageValue(rectifiedYRightLut, refinedOriginalX, refinedOriginalY,
-                                                  lutWidth, lutHeight);
-        const float leftY = rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)];
-        if (!isfinite(refinedY) || fabs(static_cast<double>(leftY) - refinedY) > maximumEpipolarError) return;
+    if constexpr (!Refraction) {
+        // 极线模式与双相位的几何一致性校验；折射模式的几何约束在三角化阶段。
+        if (useDualPhase) {
+            const float refinedY = bilinearImageValue(rectifiedYRightLut, refinedOriginalX, refinedOriginalY,
+                                                      lutWidth, lutHeight);
+            const float leftY = rectifiedYLeftLut[coordinateLutIndex(leftPixel, leftRegion, lutWidth)];
+            if (!isfinite(refinedY) || fabs(static_cast<double>(leftY) - refinedY) > maximumEpipolarError) return;
+        }
     }
 
     const double refinedFirstError = fabs(leftFirst - refinedFirst);
@@ -1135,6 +1219,8 @@ __global__ void refineMatchedRightCoordinateKernel(
     }
 
     refinedRightRectifiedX[leftPixel] = refinedRectifiedX;
+    if (refinedRightOriginalX != nullptr) refinedRightOriginalX[leftPixel] = static_cast<float>(refinedOriginalX);
+    if (refinedRightOriginalY != nullptr) refinedRightOriginalY[leftPixel] = static_cast<float>(refinedOriginalY);
     if (matchedCost) matchedCost[leftPixel] = useDualPhase
         ? static_cast<float>(sqrt(refinedResidualSquared))
         : static_cast<float>(refinedFirstNormalized);
@@ -1204,6 +1290,138 @@ __global__ void triangulateMatchedPointsKernel(
     if (!isfinite(pointX) || !isfinite(pointY) || !isfinite(pointZ)
         || pointZ <= 0.0
         || pointZ > kMaximumReconstructionDepth
+        || fabs(pointX) > FLT_MAX || fabs(pointY) > FLT_MAX) {
+        return;
+    }
+
+    const std::uint32_t outputIndex = reserveCompactedIndices(compactPointCount);
+    compactPoints[outputIndex] = Point3D{
+        static_cast<float>(pointX),
+        static_cast<float>(pointY),
+        static_cast<float>(pointZ)
+    };
+    if (organizedPoints) organizedPoints[leftPixel] = compactPoints[outputIndex];
+}
+
+/**
+ * @brief 折射三角化：把左右两条玻璃折射光线求最近点。
+ *
+ * Q 矩阵假定两条光线都是中心投影，隔着平板玻璃时不成立。这里按标定的 n、d 与
+ * 各相机法向还原每个像素的出射光线（方向与针孔一致，起点被横移），在左相机系
+ * 求公垂线中点，再乘左矫正旋转回到与 Q 矩阵相同的输出坐标系。
+ */
+__global__ void triangulateRefractedPointsKernel(
+    const std::int32_t* matchedRightIndex,
+    const float* rectifiedXLeftLut,
+    const float* rectifiedYLeftLut,
+    const float* rectifiedXRightLut,
+    const float* rectifiedYRightLut,
+    const float* refinedRightOriginalX,
+    const float* refinedRightOriginalY,
+    std::size_t pixelCount,
+    ImageRegion leftRegion,
+    int lutWidth,
+    int lutHeight,
+    Point3D* compactPoints,
+    std::uint32_t* compactPointCount,
+    Point3D* organizedPoints)
+{
+    const std::size_t leftPixel = static_cast<std::size_t>(blockIdx.x)
+        * blockDim.x + threadIdx.x;
+    if (leftPixel >= pixelCount) {
+        return;
+    }
+
+    if (organizedPoints) organizedPoints[leftPixel] = Point3D{nanf(""), nanf(""), nanf("")};
+
+    if (matchedRightIndex[leftPixel] < 0 || !g_glassModel.enabled
+        || refinedRightOriginalX == nullptr || refinedRightOriginalY == nullptr) {
+        return;
+    }
+
+    const std::size_t leftLutPixel = coordinateLutIndex(leftPixel, leftRegion, lutWidth);
+    const double leftX = rectifiedXLeftLut[leftLutPixel];
+    const double leftY = rectifiedYLeftLut[leftLutPixel];
+    const double rightOriginalX = refinedRightOriginalX[leftPixel];
+    const double rightOriginalY = refinedRightOriginalY[leftPixel];
+    if (!isfinite(leftX) || !isfinite(leftY) || !isfinite(rightOriginalX)
+        || !isfinite(rightOriginalY)) {
+        return;
+    }
+
+    const double rightX = bilinearImageValue(rectifiedXRightLut, rightOriginalX,
+                                             rightOriginalY, lutWidth, lutHeight);
+    const double rightY = bilinearImageValue(rectifiedYRightLut, rightOriginalX,
+                                             rightOriginalY, lutWidth, lutHeight);
+    if (!isfinite(rightX) || !isfinite(rightY)) {
+        return;
+    }
+
+    glassrefraction::Plate leftPlate;
+    glassrefraction::Plate rightPlate;
+    leftPlate.eta = rightPlate.eta = g_glassModel.eta;
+    leftPlate.thickness = rightPlate.thickness = g_glassModel.thickness;
+#pragma unroll
+    for (int index = 0; index < 3; ++index) {
+        leftPlate.normal[index] = g_glassModel.normal[0][index];
+        rightPlate.normal[index] = g_glassModel.normal[1][index];
+    }
+
+    double direction[3];
+    double leftOrigin[3];
+    if (!glassrefraction::directionFromRectified(
+            g_cameraModels[0].inverseRectificationH, leftX, leftY, direction)) {
+        return;
+    }
+    const double leftDirection[3] = {direction[0], direction[1], direction[2]};
+    if (!glassrefraction::emergentRay(leftPlate, leftDirection, leftOrigin)) {
+        return;
+    }
+
+    double rightOrigin[3];
+    if (!glassrefraction::directionFromRectified(
+            g_cameraModels[1].inverseRectificationH, rightX, rightY, direction)) {
+        return;
+    }
+    if (!glassrefraction::emergentRay(rightPlate, direction, rightOrigin)) {
+        return;
+    }
+    double rightDirectionLeft[3];
+    double rightOriginLeft[3];
+    glassrefraction::applyMatrix3(g_stereoRotationTranspose, direction,
+                                  rightDirectionLeft);
+    glassrefraction::transformToLeft(g_stereoRotationTranspose,
+                                     g_stereoTranslation, rightOrigin,
+                                     rightOriginLeft);
+
+    double pointInLeft[3];
+    double rayDistance = 0.0;
+    if (!glassrefraction::intersectRays(leftOrigin, leftDirection, rightOriginLeft,
+                                        rightDirectionLeft, pointInLeft,
+                                        &rayDistance)) {
+        return;
+    }
+
+    // 正确配对的两条出射光线应相交。匹配阶段不再用极线约束后，相位偶然相同但
+    // 几何上不成立的配对会在这里暴露：用精确光线间距按物距归一化后判死，
+    // 2e-4 约等于 1.5 投影像素（1.5/7350），与标定焦距无关。
+    const double rangeInLeft = sqrt(pointInLeft[0] * pointInLeft[0]
+                                    + pointInLeft[1] * pointInLeft[1]
+                                    + pointInLeft[2] * pointInLeft[2]);
+    if (!isfinite(rayDistance) || !isfinite(rangeInLeft) || rangeInLeft <= 0.0
+        || rayDistance > kMaximumRayDistanceRatio * rangeInLeft) {
+        return;
+    }
+
+    // 与 Q 矩阵三角化保持相同的输出坐标系（矫正左相机系）。
+    double point[3];
+    glassrefraction::applyMatrix3(g_leftRectificationRotation, pointInLeft, point);
+
+    const double pointX = point[0];
+    const double pointY = point[1];
+    const double pointZ = point[2];
+    if (!isfinite(pointX) || !isfinite(pointY) || !isfinite(pointZ)
+        || pointZ <= 0.0 || pointZ > kMaximumReconstructionDepth
         || fabs(pointX) > FLT_MAX || fabs(pointY) > FLT_MAX) {
         return;
     }
@@ -1577,6 +1795,10 @@ struct Context
     bool coordinateLutReady = false;
     std::array<DeviceCameraModel, kCameraCount> cameraModels{};
     std::array<double, 16> reprojectionQ{};
+    GlassModel glass;
+    std::array<double, 9> stereoRotationTranspose{};
+    std::array<double, 3> stereoTranslation{};
+    std::array<double, 9> leftRectificationRotation{};
     std::array<float, kCameraCount> rectifiedYMinimum{};
     std::array<float, kCameraCount> rectifiedYMaximum{};
     double rectifiedFocalLengthX = 0.0;
@@ -1626,6 +1848,7 @@ void resetCoordinateLut(Context* context)
     context->rectifiedFocalLengthX = 0.0;
     context->rectifiedFocalLengthY = 0.0;
     context->focalLengthTimesBaseline = 0.0;
+    context->glass = GlassModel{};
     resetPointCloud(context);
 }
 
@@ -1754,6 +1977,21 @@ bool buildCoordinateLut(Context* context,
     }
     std::copy_n(hostModels, kCameraCount, context->cameraModels.begin());
     context->reprojectionQ = calibration.reprojectionQ;
+    context->glass = calibration.glass;
+    context->stereoRotationTranspose = calibration.stereoRotationTranspose;
+    context->stereoTranslation = calibration.stereoTranslation;
+    context->leftRectificationRotation = calibration.leftRectificationRotation;
+
+    GlassDeviceModel hostGlass{};
+    hostGlass.eta = calibration.glass.eta;
+    hostGlass.thickness = calibration.glass.thickness;
+    hostGlass.enabled = calibration.glass.enabled;
+    for (int side = 0; side < kCameraCount; ++side) {
+        std::copy(calibration.glass.normal[side].begin(),
+                  calibration.glass.normal[side].end(),
+                  hostGlass.normal[side]);
+    }
+
     if (!checkCuda(cudaMemcpyToSymbolAsync(g_cameraModels,
                                            hostModels,
                                            sizeof(hostModels),
@@ -1767,7 +2005,35 @@ bool buildCoordinateLut(Context* context,
                                               0,
                                               cudaMemcpyHostToDevice,
                                               context->stream),
-                      "upload stereo reprojection matrix", errorMessage)) {
+                      "upload stereo reprojection matrix", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_glassModel,
+                                              &hostGlass,
+                                              sizeof(hostGlass),
+                                              0,
+                                              cudaMemcpyHostToDevice,
+                                              context->stream),
+                      "upload glass refraction constants", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_stereoRotationTranspose,
+                                              calibration.stereoRotationTranspose.data(),
+                                              sizeof(g_stereoRotationTranspose),
+                                              0,
+                                              cudaMemcpyHostToDevice,
+                                              context->stream),
+                      "upload stereo rotation transpose", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_stereoTranslation,
+                                              calibration.stereoTranslation.data(),
+                                              sizeof(g_stereoTranslation),
+                                              0,
+                                              cudaMemcpyHostToDevice,
+                                              context->stream),
+                      "upload stereo translation", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_leftRectificationRotation,
+                                              calibration.leftRectificationRotation.data(),
+                                              sizeof(g_leftRectificationRotation),
+                                              0,
+                                              cudaMemcpyHostToDevice,
+                                              context->stream),
+                      "upload left rectification rotation", errorMessage)) {
         resetCoordinateLut(context);
         return false;
     }
@@ -1842,6 +2108,11 @@ bool isCoordinateLutReady(const Context* context, int width, int height)
         && width > 0 && height > 0
         && context->coordinateLutWidth == width
         && context->coordinateLutHeight == height;
+}
+
+bool hasGlassRefraction(const Context* context)
+{
+    return context != nullptr && context->coordinateLutReady && context->glass.enabled;
 }
 
 void clearCoordinateLut(Context* context)
@@ -1939,6 +2210,14 @@ bool run(Context* context,
 
     // CUDA geometry constants are shared by contexts. Restore this context's
     // calibration while holding geometryExecutionMutex through stream completion.
+    GlassDeviceModel activeGlass{};
+    activeGlass.eta = context->glass.eta;
+    activeGlass.thickness = context->glass.thickness;
+    activeGlass.enabled = context->glass.enabled;
+    for (int side = 0; side < kCameraCount; ++side) {
+        std::copy(context->glass.normal[side].begin(),
+                  context->glass.normal[side].end(), activeGlass.normal[side]);
+    }
     if (!context->coordinateLutReady
         || !checkCuda(cudaMemcpyToSymbolAsync(g_cameraModels, context->cameraModels.data(),
                          sizeof(DeviceCameraModel) * kCameraCount, 0,
@@ -1946,7 +2225,22 @@ bool run(Context* context,
                       "activate camera calibration", errorMessage)
         || !checkCuda(cudaMemcpyToSymbolAsync(g_reprojectionQ, context->reprojectionQ.data(),
                          sizeof(double) * 16, 0, cudaMemcpyHostToDevice, context->stream),
-                      "activate reprojection matrix", errorMessage)) {
+                      "activate reprojection matrix", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_glassModel, &activeGlass,
+                         sizeof(activeGlass), 0, cudaMemcpyHostToDevice, context->stream),
+                      "activate glass refraction model", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_stereoRotationTranspose,
+                         context->stereoRotationTranspose.data(),
+                         sizeof(double) * 9, 0, cudaMemcpyHostToDevice, context->stream),
+                      "activate stereo rotation transpose", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_stereoTranslation,
+                         context->stereoTranslation.data(),
+                         sizeof(double) * 3, 0, cudaMemcpyHostToDevice, context->stream),
+                      "activate stereo translation", errorMessage)
+        || !checkCuda(cudaMemcpyToSymbolAsync(g_leftRectificationRotation,
+                         context->leftRectificationRotation.data(),
+                         sizeof(double) * 9, 0, cudaMemcpyHostToDevice, context->stream),
+                      "activate left rectification rotation", errorMessage)) {
         if (!context->coordinateLutReady) setError(errorMessage, "Coordinate LUT is not ready.");
         return false;
     }
@@ -2178,9 +2472,13 @@ bool run(Context* context,
     }
 
 
+    // 折射模式下第二轴改成投影 Y：网格完全由两个投影坐标构成，几何量只出现在
+    // 三角化；极线模式保持原有的相位—矫正 Y 网格。
+    const bool refractionMatch = parameters.useGlassRefraction && context->glass.enabled;
     GridParameters grid{};
     grid.firstBinSize = parameters.projectorCoordinateBinSizePixels;
-    grid.secondBinSize = parameters.epipolarBinSize;
+    grid.secondBinSize = refractionMatch ? parameters.projectorCoordinateBinSizePixels
+                                         : parameters.epipolarBinSize;
     const double firstPadding
         = parameters.projectorCoordinateSearchRadiusPixels[0]
             + grid.firstBinSize;
@@ -2190,13 +2488,26 @@ bool run(Context* context,
         = static_cast<double>(heterodyneParameters[0].unambiguousCoordinateRange)
             + firstPadding;
 
-    const double secondMaximum = context->rectifiedYMaximum[1];
-    grid.secondMinimum = std::floor(context->rectifiedYMinimum[1] / grid.secondBinSize)
-        * grid.secondBinSize;
+    if (refractionMatch) {
+        const double secondPadding
+            = parameters.projectorCoordinateSearchRadiusPixels[1]
+                + grid.secondBinSize;
+        grid.secondMinimum = std::floor(-secondPadding / grid.secondBinSize)
+            * grid.secondBinSize;
+        const double secondMaximum
+            = static_cast<double>(heterodyneParameters[1].unambiguousCoordinateRange)
+                + secondPadding;
+        grid.secondBinCount = static_cast<int>(std::floor(
+            (secondMaximum - grid.secondMinimum) / grid.secondBinSize)) + 1;
+    } else {
+        const double secondMaximum = context->rectifiedYMaximum[1];
+        grid.secondMinimum = std::floor(context->rectifiedYMinimum[1] / grid.secondBinSize)
+            * grid.secondBinSize;
+        grid.secondBinCount = static_cast<int>(std::floor(
+            (secondMaximum - grid.secondMinimum) / grid.secondBinSize)) + 1;
+    }
     grid.firstBinCount = static_cast<int>(std::floor(
         (firstMaximum - grid.firstMinimum) / grid.firstBinSize)) + 1;
-    grid.secondBinCount = static_cast<int>(std::floor(
-        (secondMaximum - grid.secondMinimum) / grid.secondBinSize)) + 1;
 
     const std::int64_t cellCount64 = static_cast<std::int64_t>(
         grid.firstBinCount) * grid.secondBinCount;
@@ -2216,6 +2527,8 @@ bool run(Context* context,
     DeviceBuffer<std::int32_t> matchedRightIndex;
     DeviceBuffer<float> matchedCost;
     DeviceBuffer<float> refinedRightRectifiedX;
+    DeviceBuffer<float> refinedRightOriginalX;
+    DeviceBuffer<float> refinedRightOriginalY;
     DeviceBuffer<std::uint32_t> matchCounts;
     DeviceBuffer<std::uint32_t> compactPointCount;
     if (!cellCounts.allocate(cellCount, errorMessage)
@@ -2226,6 +2539,9 @@ bool run(Context* context,
         || !matchedRightIndex.allocate(leftPixelCount, errorMessage)
         || (parameters.retainMatchDiagnostics && !matchedCost.allocate(leftPixelCount, errorMessage))
         || !refinedRightRectifiedX.allocate(leftPixelCount, errorMessage)
+        || (refractionMatch
+            && (!refinedRightOriginalX.allocate(leftPixelCount, errorMessage)
+                || !refinedRightOriginalY.allocate(leftPixelCount, errorMessage)))
         || !matchCounts.allocate(2, errorMessage)
         || !context->rawPointCloud.allocate(leftPixelCount, errorMessage)
         || !compactPointCount.allocate(1, errorMessage)) {
@@ -2258,10 +2574,17 @@ bool run(Context* context,
 
     const int rightPixelBlockCount = static_cast<int>(
         (rightPixelCount + kThreadCount - 1) / kThreadCount);
-    countRightGridKernel<<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
-        firstCoordinateRight, rectifiedYRightLut, validMaskRight,
-        rightPixelCount, regions[1], context->coordinateLutWidth,
-        grid, cellCounts.data());
+    if (refractionMatch) {
+        countRightGridKernel<true><<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
+            firstCoordinateRight, secondCoordinateRight, rectifiedYRightLut,
+            validMaskRight, rightPixelCount, regions[1],
+            context->coordinateLutWidth, grid, cellCounts.data());
+    } else {
+        countRightGridKernel<false><<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
+            firstCoordinateRight, secondCoordinateRight, rectifiedYRightLut,
+            validMaskRight, rightPixelCount, regions[1],
+            context->coordinateLutWidth, grid, cellCounts.data());
+    }
     if (!checkCuda(cudaGetLastError(), "count right-image hash buckets", errorMessage)) {
         return false;
     }
@@ -2289,16 +2612,19 @@ bool run(Context* context,
         return false;
     }
 
-    scatterRightGridKernel<<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
-        firstCoordinateRight,
-        rectifiedYRightLut,
-        validMaskRight,
-        rightPixelCount,
-        regions[1],
-        context->coordinateLutWidth,
-        grid,
-        cellCursors.data(),
-        orderedRightIndices.data());
+    if (refractionMatch) {
+        scatterRightGridKernel<true><<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
+            firstCoordinateRight, secondCoordinateRight, rectifiedYRightLut,
+            validMaskRight, rightPixelCount, regions[1],
+            context->coordinateLutWidth, grid, cellCursors.data(),
+            orderedRightIndices.data());
+    } else {
+        scatterRightGridKernel<false><<<rightPixelBlockCount, kThreadCount, 0, context->stream>>>(
+            firstCoordinateRight, secondCoordinateRight, rectifiedYRightLut,
+            validMaskRight, rightPixelCount, regions[1],
+            context->coordinateLutWidth, grid, cellCursors.data(),
+            orderedRightIndices.data());
+    }
     if (!checkCuda(cudaGetLastError(), "scatter the right image into the hash grid", errorMessage)) {
         return false;
     }
@@ -2310,7 +2636,9 @@ bool run(Context* context,
         ? parameters.projectorCoordinateSearchRadiusPixels[1]
         : parameters.epipolarSearchRadiusPixels;
     const int secondBinSearchRadius = static_cast<int>(std::ceil(
-        parameters.epipolarSearchRadiusPixels / grid.secondBinSize));
+        (refractionMatch ? parameters.projectorCoordinateSearchRadiusPixels[1]
+                         : parameters.epipolarSearchRadiusPixels)
+        / grid.secondBinSize));
     const int leftPixelBlockCount = static_cast<int>(
         (leftPixelCount + kThreadCount - 1) / kThreadCount);
     if (!checkCuda(cudaMemsetAsync(matchCounts.data(), 0, 2 * sizeof(std::uint32_t), context->stream),
@@ -2318,59 +2646,62 @@ bool run(Context* context,
         return false;
     }
 
-    matchLeftToRightKernel<<<leftPixelBlockCount, kThreadCount, 0, context->stream>>>(
-        firstCoordinateLeft,
-        firstCoordinateRight,
-        secondCoordinateLeft,
-        secondCoordinateRight,
-        rectifiedYLeftLut,
-        rectifiedYRightLut,
-        validMaskLeft,
-        leftPixelCount,
-        regions[0],
-        regions[1],
-        context->coordinateLutWidth,
-        parameters.useDualPhase,
-        grid,
-        cellOffsets.data(),
-        orderedRightIndices.data(),
-        firstBinSearchRadius,
-        secondBinSearchRadius,
-        parameters.projectorCoordinateSearchRadiusPixels[0],
-        secondSearchRadius,
-        parameters.epipolarSearchRadiusPixels,
-        matchedRightIndex.data(),
-        matchedCost.data(),
-        matchCounts.data());
+    if (refractionMatch) {
+        matchLeftToRightKernel<true><<<leftPixelBlockCount, kThreadCount, 0, context->stream>>>(
+            firstCoordinateLeft, firstCoordinateRight, secondCoordinateLeft,
+            secondCoordinateRight, rectifiedYLeftLut, rectifiedYRightLut,
+            validMaskLeft, leftPixelCount, regions[0], regions[1],
+            context->coordinateLutWidth, parameters.useDualPhase, grid,
+            cellOffsets.data(), orderedRightIndices.data(), firstBinSearchRadius,
+            secondBinSearchRadius,
+            parameters.projectorCoordinateSearchRadiusPixels[0],
+            secondSearchRadius, parameters.epipolarSearchRadiusPixels,
+            matchedRightIndex.data(), matchedCost.data(), matchCounts.data());
+    } else {
+        matchLeftToRightKernel<false><<<leftPixelBlockCount, kThreadCount, 0, context->stream>>>(
+            firstCoordinateLeft, firstCoordinateRight, secondCoordinateLeft,
+            secondCoordinateRight, rectifiedYLeftLut, rectifiedYRightLut,
+            validMaskLeft, leftPixelCount, regions[0], regions[1],
+            context->coordinateLutWidth, parameters.useDualPhase, grid,
+            cellOffsets.data(), orderedRightIndices.data(), firstBinSearchRadius,
+            secondBinSearchRadius,
+            parameters.projectorCoordinateSearchRadiusPixels[0],
+            secondSearchRadius, parameters.epipolarSearchRadiusPixels,
+            matchedRightIndex.data(), matchedCost.data(), matchCounts.data());
+    }
     if (!checkCuda(cudaGetLastError(), "launch left-to-right matching kernel",
                    errorMessage)) {
         return false;
     }
 
-    refineMatchedRightCoordinateKernel<<<leftPixelBlockCount, kThreadCount, 0,
-                                          context->stream>>>(
-        firstCoordinateLeft,
-        firstCoordinateRight,
-        secondCoordinateLeft,
-        secondCoordinateRight,
-        rectifiedXRightLut,
-        rectifiedYLeftLut,
-        rectifiedYRightLut,
-        validMaskRight,
-        matchedRightIndex.data(),
-        leftPixelCount,
-        regions[0],
-        regions[1],
-        context->coordinateLutWidth,
-        context->coordinateLutHeight,
-        parameters.useDualPhase,
-        parameters.subpixelMethod,
-        parameters.projectorCoordinateSearchRadiusPixels[0],
-        secondSearchRadius,
-        parameters.epipolarSearchRadiusPixels,
-        matchedCost.data(),
-        refinedRightRectifiedX.data(),
-        matchCounts.data() + 1);
+    if (refractionMatch) {
+        refineMatchedRightCoordinateKernel<true><<<leftPixelBlockCount, kThreadCount, 0,
+                                                  context->stream>>>(
+            firstCoordinateLeft, firstCoordinateRight, secondCoordinateLeft,
+            secondCoordinateRight, rectifiedXRightLut, rectifiedYLeftLut,
+            rectifiedYRightLut, validMaskRight, matchedRightIndex.data(),
+            leftPixelCount, regions[0], regions[1], context->coordinateLutWidth,
+            context->coordinateLutHeight, parameters.useDualPhase,
+            parameters.subpixelMethod,
+            parameters.projectorCoordinateSearchRadiusPixels[0],
+            secondSearchRadius, parameters.epipolarSearchRadiusPixels,
+            matchedCost.data(), refinedRightRectifiedX.data(),
+            refinedRightOriginalX.data(), refinedRightOriginalY.data(),
+            matchCounts.data() + 1);
+    } else {
+        refineMatchedRightCoordinateKernel<false><<<leftPixelBlockCount, kThreadCount, 0,
+                                                   context->stream>>>(
+            firstCoordinateLeft, firstCoordinateRight, secondCoordinateLeft,
+            secondCoordinateRight, rectifiedXRightLut, rectifiedYLeftLut,
+            rectifiedYRightLut, validMaskRight, matchedRightIndex.data(),
+            leftPixelCount, regions[0], regions[1], context->coordinateLutWidth,
+            context->coordinateLutHeight, parameters.useDualPhase,
+            parameters.subpixelMethod,
+            parameters.projectorCoordinateSearchRadiusPixels[0],
+            secondSearchRadius, parameters.epipolarSearchRadiusPixels,
+            matchedCost.data(), refinedRightRectifiedX.data(), nullptr, nullptr,
+            matchCounts.data() + 1);
+    }
     if (!checkCuda(cudaGetLastError(),
                    "launch local Jacobian subpixel refinement kernel",
                    errorMessage)) {
@@ -2383,18 +2714,26 @@ bool run(Context* context,
                    "clear compact point-cloud count", errorMessage)) {
         return false;
     }
-    triangulateMatchedPointsKernel<<<leftPixelBlockCount, kThreadCount, 0,
-                                     context->stream>>>(
-        matchedRightIndex.data(),
-        rectifiedXLeftLut,
-        rectifiedYLeftLut,
-        refinedRightRectifiedX.data(),
-        leftPixelCount,
-        regions[0],
-        context->coordinateLutWidth,
-        context->rawPointCloud.data(),
-        compactPointCount.data(),
-        parameters.retainOrganizedPointMap ? context->organizedPointMap.data() : nullptr);
+    if (refractionMatch) {
+        triangulateRefractedPointsKernel<<<leftPixelBlockCount, kThreadCount, 0,
+                                           context->stream>>>(
+            matchedRightIndex.data(), rectifiedXLeftLut, rectifiedYLeftLut,
+            rectifiedXRightLut, rectifiedYRightLut, refinedRightOriginalX.data(),
+            refinedRightOriginalY.data(), leftPixelCount, regions[0],
+            context->coordinateLutWidth, context->coordinateLutHeight,
+            context->rawPointCloud.data(), compactPointCount.data(),
+            parameters.retainOrganizedPointMap ? context->organizedPointMap.data()
+                                               : nullptr);
+    } else {
+        triangulateMatchedPointsKernel<<<leftPixelBlockCount, kThreadCount, 0,
+                                         context->stream>>>(
+            matchedRightIndex.data(), rectifiedXLeftLut, rectifiedYLeftLut,
+            refinedRightRectifiedX.data(), leftPixelCount, regions[0],
+            context->coordinateLutWidth, context->rawPointCloud.data(),
+            compactPointCount.data(),
+            parameters.retainOrganizedPointMap ? context->organizedPointMap.data()
+                                               : nullptr);
+    }
     if (!checkCuda(cudaGetLastError(), "launch GPU point-cloud triangulation kernel",
                    errorMessage)) {
         return false;

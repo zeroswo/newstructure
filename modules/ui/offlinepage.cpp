@@ -34,6 +34,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStandardItemModel>
 #include <QTextEdit>
 #include <QVBoxLayout>
 #include <QVector>
@@ -970,18 +971,25 @@ void OfflinePage::buildCoordinateLut()
                   .arg(imageSize.height()));
 
     updateAvailableActions();
-    backgroundTask_.start<bool>(this,
-        [backend = reconstructor_.get(), leftSize, rightSize, calibrationPath](bool& built, QString& error) {
+    struct LutWork {
+        ThreeFrequencyFourStepCalibrationInfo info;
+        bool built = false;
+    };
+    backgroundTask_.start<LutWork>(this,
+        [backend = reconstructor_.get(), leftSize, rightSize, calibrationPath](LutWork& work, QString& error) {
             std::string detail;
-            built = backend->buildCoordinateLut(
+            work.built = backend->buildCoordinateLut(
                 cv::Size(leftSize.width(), leftSize.height()),
-                cv::Size(rightSize.width(), rightSize.height()), calibrationPath.constData(), &detail);
+                cv::Size(rightSize.width(), rightSize.height()), calibrationPath.constData(),
+                &detail, &work.info);
             error = QString::fromUtf8(detail.c_str());
         },
-        [this, imageSize](bool built, const QString& message, qint64 elapsedMilliseconds) {
+        [this, imageSize](LutWork work, const QString& message, qint64 elapsedMilliseconds) {
             reconstructionRunning_ = false;
-            coordinateLutAvailable_ = built && message.isEmpty();
+            coordinateLutAvailable_ = work.built && message.isEmpty();
+            glassRefractionActive_ = coordinateLutAvailable_ && work.info.glassRefraction;
             if (!coordinateLutAvailable_) {
+                glassRefractionActive_ = false;
                 coordinateLutStatusLabel_->setText(QStringLiteral("建立失败，请重试"));
                 buildCoordinateLutButton_->setText(QStringLiteral("建立坐标 LUT"));
                 updateAvailableActions();
@@ -991,14 +999,43 @@ void OfflinePage::buildCoordinateLut()
                 return;
             }
 
+            if (glassRefractionActive_) {
+                // 带玻璃折射：匹配只用两个投影坐标、几何量只在三角化使用，因此锁定双相位。
+                if (!dualPhaseMode()) {
+                    matchingModeButton_->setChecked(true);
+                }
+                const auto describe = [](int side, double tilt, double azimuth) {
+                    return QStringLiteral("%1 %.2f°/%.2f°")
+                        .arg(side == 0 ? QStringLiteral("左") : QStringLiteral("右"))
+                        .arg(tilt)
+                        .arg(azimuth);
+                };
+                appendLog(QStringLiteral(
+                    "含玻璃折射标定：n=%1，d=%2；法向 %3，%4；两法向一致性 %5°。"
+                    "匹配使用投影 X/Y 网格，三角化按折射光线求交。")
+                              .arg(work.info.refractiveIndex, 0, 'g', 8)
+                              .arg(work.info.thickness, 0, 'g', 8)
+                              .arg(describe(0, work.info.glassTiltDegrees[0],
+                                            work.info.glassAzimuthDegrees[0]))
+                              .arg(describe(1, work.info.glassTiltDegrees[1],
+                                            work.info.glassAzimuthDegrees[1]))
+                              .arg(work.info.axisConsistencyDegrees, 0, 'f', 4));
+                appendLog(QStringLiteral(
+                    "带玻璃折射的标定只支持横竖双相位（每侧 24 张或 6 张 TIFF）；"
+                    "已锁定匹配方式，并禁用“一阶最小二乘+极线约束”与极线半径。"));
+            }
+
             coordinateLutStatusLabel_->setText(
-                QStringLiteral("已建立（左右相机，%1 × %2）")
+                QStringLiteral("已建立（左右相机，%1 × %2）%3")
                     .arg(imageSize.width())
-                    .arg(imageSize.height()));
+                    .arg(imageSize.height())
+                    .arg(glassRefractionActive_ ? QStringLiteral("，含玻璃折射") : QString()));
             buildCoordinateLutButton_->setText(QStringLiteral("重新建立坐标 LUT"));
-            summaryLabel_->setText(
-                QStringLiteral("状态：左右相机坐标 LUT 已建立，耗时 %1 ms，可以执行重建。")
-                    .arg(elapsedMilliseconds));
+            summaryLabel_->setText(glassRefractionActive_
+                ? QStringLiteral("状态：坐标 LUT 已建立（含玻璃折射），耗时 %1 ms，可以执行双相位重建。")
+                      .arg(elapsedMilliseconds)
+                : QStringLiteral("状态：左右相机坐标 LUT 已建立，耗时 %1 ms，可以执行重建。")
+                      .arg(elapsedMilliseconds));
             appendLog(QStringLiteral("坐标 LUT 建立完成：左右相机整图映射已保存在 GPU，耗时 %1 ms。")
                           .arg(elapsedMilliseconds));
             updateAvailableActions();
@@ -1081,6 +1118,7 @@ void OfflinePage::runReconstruction()
         ? ThreeFrequencyFourStepMatchingMode::DualPhase
         : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
     options.epipolarSearchRadiusPixels = epipolarSearchRadiusSpinBox_->value();
+    options.useGlassRefraction = glassRefractionActive_;
     for (int direction = 0; direction < 2; ++direction) {
         options.directions[direction].fringePeriods = fringePeriods(direction);
         options.directions[direction].rejectInconsistentMiddleFrequencyOrder
@@ -1774,6 +1812,7 @@ void OfflinePage::invalidatePointCloud(const QString& reason)
 void OfflinePage::invalidateCoordinateLut()
 {
     coordinateLutAvailable_ = false;
+    glassRefractionActive_ = false;
     if (coordinateLutStatusLabel_ != nullptr) {
         coordinateLutStatusLabel_->setText(
             QStringLiteral("未建立（重建前必须建立）"));
@@ -1805,13 +1844,27 @@ void OfflinePage::updateAvailableActions()
                                 && (cameraSideCombo_->currentIndex() == 0
                                         ? leftRoi_.isValid()
                                         : rightRoi_.isValid()));
-    matchingModeButton_->setEnabled(!reconstructionRunning_);
+    matchingModeButton_->setEnabled(!reconstructionRunning_ && !glassRefractionActive_);
     inputModeButton_->setEnabled(!reconstructionRunning_);
     phaseEnhancementEditor_->setBusy(reconstructionRunning_);
     phaseEnhancementEditor_->setWrappedPhaseInput(phaseInputMode());
     phaseEnhancementEditor_->setEnabled(!reconstructionRunning_);
     subpixelMethodCombo_->setEnabled(!reconstructionRunning_);
-    epipolarSearchRadiusSpinBox_->setEnabled(!reconstructionRunning_);
+    // 折射模式下极线不是直线：一阶极线方法禁用，极线半径参数不再参与匹配。
+    if (auto* subpixelModel
+        = qobject_cast<QStandardItemModel*>(subpixelMethodCombo_->model())) {
+        if (subpixelModel->item(1) != nullptr) {
+            subpixelModel->item(1)->setEnabled(!glassRefractionActive_);
+        }
+    }
+    if (glassRefractionActive_
+        && subpixelMethodCombo_->currentData().toInt()
+            == static_cast<int>(SubpixelRefinementMethod::EpipolarPlane1D)) {
+        const QSignalBlocker blocker(subpixelMethodCombo_);
+        subpixelMethodCombo_->setCurrentIndex(0);
+    }
+    epipolarSearchRadiusSpinBox_->setEnabled(!reconstructionRunning_
+                                             && !glassRefractionActive_);
     for (QDoubleSpinBox* searchRadius
          : projectorCoordinateSearchRadiusSpinBoxes_) {
         searchRadius->setEnabled(!reconstructionRunning_);

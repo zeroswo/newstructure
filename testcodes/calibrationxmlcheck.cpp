@@ -106,26 +106,21 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    const std::string model = glass["model"].string();
     const double refractiveIndex = glass["refractiveIndex"].real();
     const double thickness = glass["thickness"].real();
-    const double referenceDepth = glass["referenceDepth"].real();
     const std::string source = glass["source"].string();
     cv::Mat normal1, normal2;
     glass["normal1"] >> normal1;
     glass["normal2"] >> normal2;
 
-    std::printf("      Glass: model=%s n=%.6f d=%.6f source=%s referenceDepth=%.3f\n",
-                model.c_str(), refractiveIndex, thickness, source.c_str(),
-                referenceDepth);
+    std::printf("      Glass: refraction model  n=%.6f d=%.6f source=%s\n",
+                refractiveIndex, thickness, source.c_str());
 
-    if (model == "refraction") {
-        if (!(refractiveIndex > 1.0 && refractiveIndex <= 2.5)) {
-            return fail("refractiveIndex outside (1, 2.5]");
-        }
-        if (!(thickness > 0.0)) {
-            return fail("thickness must be positive");
-        }
+    if (!(refractiveIndex > 1.0 && refractiveIndex <= 2.5)) {
+        return fail("refractiveIndex outside (1, 2.5]");
+    }
+    if (!(thickness > 0.0)) {
+        return fail("thickness must be positive");
     }
     if (normal1.total() != 3 || normal2.total() != 3) {
         return fail("normal1/normal2 must hold three values");

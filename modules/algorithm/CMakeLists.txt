@@ -3,6 +3,7 @@ add_library(algorithm STATIC
     threefrequencyfourstepreconstructor.cpp
     threefrequencyfourstepcuda_p.h
     threefrequencyfourstepcuda.cu
+    glassrefraction.h
     phaseautotuning.h
 )
 

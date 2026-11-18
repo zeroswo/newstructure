@@ -86,6 +86,31 @@ struct ThreeFrequencyFourStepOptions
     SubpixelRefinementMethod subpixelMethod = SubpixelRefinementMethod::CentralDifference;
     bool retainMatchDiagnostics = true; ///< 逐像素索引和代价回传；关闭时仍回传匹配计数。
     bool retainOrganizedPointMap = false; ///< Optional diagnostic XYZ indexed by left ROI pixel.
+    /**
+     * @brief 标定文件含 Glass 组时是否启用折射模型。
+     *
+     * 启用后哈希网格第二轴改为投影 Y，匹配只比较两个投影坐标，三角化在折射
+     * 光线上求交；此时只支持横竖双相位（每侧 24 张或 6 张 TIFF），单方向与
+     * 一阶极线亚像素方法都会被拒绝。文件不含 Glass 组时该开关无作用。
+     */
+    bool useGlassRefraction = true;
+};
+
+/**
+ * @brief 标定文件解析出的折射信息，供界面提示、日志与参数校验使用。
+ *
+ * glassRefraction 为 false 时其余字段无意义。倾角是法向与光轴的夹角，方位角
+ * 是法向在图像平面内投影的方向，均以度为单位。
+ */
+struct ThreeFrequencyFourStepCalibrationInfo
+{
+    bool glassRefraction = false;
+    double refractiveIndex = 0.0;
+    double thickness = 0.0;
+    std::array<std::array<double, 3>, 2> glassNormal{};
+    std::array<double, 2> glassTiltDegrees{};
+    std::array<double, 2> glassAzimuthDegrees{};
+    double axisConsistencyDegrees = 0.0; ///< ∠(normal2, R·normal1)
 };
 
 /** @brief 标定坐标系中的一个三维点，长度单位与标定平移向量T一致。 */
@@ -217,17 +242,24 @@ public:
     /**
      * @brief 使用标定文件在GPU上建立左右相机整幅图像的去畸变/极线坐标LUT。
      * @param imageSize 原始左右图像尺寸。
-     * @param calibrationXml OpenCV FileStorage格式XML，字段为K1、D1、K2、D2、R、T。
+     * @param calibrationXml OpenCV FileStorage格式XML，字段为K1、D1、K2、D2、R、T，
+     *        可选Glass折射组（refractiveIndex、thickness、normal1、normal2）。
      * @param errorMessage 可选错误说明。
      */
     bool buildCoordinateLut(const cv::Size& imageSize,
                             const std::string& calibrationXml,
                             std::string* errorMessage = nullptr);
 
-    /** @brief 支持不同左右尺寸；LUT画布覆盖双方，不缩放或补齐输入图。 */
+    /** @brief 支持不同左右尺寸；LUT画布覆盖双方，不缩放或补齐输入图。
+     *  @param info 非空时写入解析出的折射信息，文件不含Glass组时glassRefraction为false。
+     */
     bool buildCoordinateLut(const cv::Size& leftSize, const cv::Size& rightSize,
                             const std::string& calibrationXml,
-                            std::string* errorMessage = nullptr);
+                            std::string* errorMessage = nullptr,
+                            ThreeFrequencyFourStepCalibrationInfo* info = nullptr);
+
+    /** @return 当前坐标 LUT 是否由含 Glass 折射组的标定建立。 */
+    bool hasGlassRefraction() const;
 
     /** @return 当前GPU上下文是否持有指定图像尺寸的完整左右坐标LUT。 */
     bool hasCoordinateLut(const cv::Size& imageSize) const;

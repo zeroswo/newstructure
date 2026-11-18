@@ -53,6 +53,132 @@ void copyMatrix4x4(const cv::Mat& matrix, std::array<double, 16>* destination)
     }
 }
 
+/**
+ * @brief 读取可选的 Glass 折射组。
+ *
+ * 没有 Glass 节点时保持纯针孔标定，行为与历史版本完全一致。存在时要求
+ * refractiveIndex、thickness 与至少一个法向；normal2 缺省时按 R·normal1 推导，
+ * 两者都给时校验一致性。法向以各相机自身坐标系表示，必须指向物方。
+ */
+bool loadGlassModel(cv::FileStorage& storage, const cv::Mat& stereoR,
+                    cuda_backend::Calibration* calibration,
+                    std::string* errorMessage)
+{
+    const cv::FileNode glass = storage["Glass"];
+    if (glass.empty() || !glass.isMap()) {
+        return true;
+    }
+
+    const double refractiveIndex = glass["refractiveIndex"].real();
+    const double thickness = glass["thickness"].real();
+    if (!std::isfinite(refractiveIndex) || refractiveIndex <= 1.0
+        || refractiveIndex > 2.5) {
+        setError(errorMessage,
+                 "Glass.refractiveIndex 必须是 (1, 2.5] 内的有限值（玻璃相对空气的折射率）。");
+        return false;
+    }
+    if (!std::isfinite(thickness) || thickness <= 0.0) {
+        setError(errorMessage,
+                 "Glass.thickness 必须是大于 0 的有限值，单位与标定 T 一致。");
+        return false;
+    }
+
+    // 返回值：1=读到有效单位向量，0=节点不存在，负值=格式错误。
+    const auto readAxis = [&glass](const char* name, std::array<double, 3>* axis) {
+        const cv::FileNode node = glass[name];
+        if (node.empty()) {
+            return 0;
+        }
+        cv::Mat value;
+        node >> value;
+        if (value.total() != 3) {
+            return -1;
+        }
+        value = value.reshape(1, 3);
+        value.convertTo(value, CV_64F);
+        if (!cv::checkRange(value)) {
+            return -1;
+        }
+        const double length = std::sqrt(value.at<double>(0) * value.at<double>(0)
+                                        + value.at<double>(1) * value.at<double>(1)
+                                        + value.at<double>(2) * value.at<double>(2));
+        if (!std::isfinite(length) || length <= 1.0e-9
+            || std::abs(length - 1.0) > 1.0e-3) {
+            return -2;
+        }
+        for (int index = 0; index < 3; ++index) {
+            (*axis)[index] = value.at<double>(index) / length;
+        }
+        return 1;
+    };
+
+    std::array<double, 3> axes[2] = {};
+    const int leftState = readAxis("normal1", &axes[0]);
+    if (leftState == 0) {
+        setError(errorMessage, "Glass 组缺少 normal1：至少需要给出左相机坐标系下的法向。");
+        return false;
+    }
+    if (leftState < 0) {
+        setError(errorMessage,
+                 leftState == -2
+                     ? "Glass.normal1 不是单位向量（长度偏差超过 1e-3）。"
+                     : "Glass.normal1 必须是 3 个有限数值。");
+        return false;
+    }
+
+    // 同一块平板在右相机系下的表达：normal2 = R · normal1。
+    std::array<double, 3> propagated = {};
+    for (int row = 0; row < 3; ++row) {
+        propagated[row] = 0.0;
+        for (int column = 0; column < 3; ++column) {
+            propagated[row] += stereoR.at<double>(row, column) * axes[0][column];
+        }
+    }
+
+    const int rightState = readAxis("normal2", &axes[1]);
+    if (rightState < 0) {
+        setError(errorMessage,
+                 rightState == -2
+                     ? "Glass.normal2 不是单位向量（长度偏差超过 1e-3）。"
+                     : "Glass.normal2 必须是 3 个有限数值。");
+        return false;
+    }
+    if (rightState == 0) {
+        axes[1] = propagated;
+    } else {
+        double dot = 0.0;
+        for (int index = 0; index < 3; ++index) {
+            dot += propagated[index] * axes[1][index];
+        }
+        const double angle = std::acos(std::min(1.0, std::max(-1.0, dot)))
+            * 180.0 / 3.14159265358979323846;
+        if (!std::isfinite(angle) || angle > 10.0) {
+            setError(errorMessage,
+                     "Glass.normal2 与 R·normal1 相差 "
+                         + std::to_string(angle)
+                         + " 度；两块法向必须描述同一块平板，请检查 R 的约定或是否混用了不同标定。");
+            return false;
+        }
+    }
+
+    for (int side = 0; side < 2; ++side) {
+        if (axes[side][2] <= 0.0) {
+            setError(errorMessage,
+                     std::string(side == 0 ? "Glass.normal1" : "Glass.normal2")
+                         + " 的 z 分量为负：法向必须指向物方，疑似取反。");
+            return false;
+        }
+    }
+
+    calibration->glass.enabled = true;
+    calibration->glass.eta = 1.0 / refractiveIndex;
+    calibration->glass.thickness = thickness;
+    for (int side = 0; side < 2; ++side) {
+        calibration->glass.normal[side] = axes[side];
+    }
+    return true;
+}
+
 bool loadCalibration(const std::string& xmlPath,
                      const cv::Size& imageSize,
                      cuda_backend::Calibration* calibration,
@@ -185,7 +311,20 @@ bool loadCalibration(const std::string& xmlPath,
         calibration->distortion[0][index] = D1.at<double>(0, index);
         calibration->distortion[1][index] = D2.at<double>(0, index);
     }
-    return true;
+
+    // 折射三角化在左相机系求交，因此保存 Rⁱ(转置)、T 和左矫正旋转 R1。
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            calibration->stereoRotationTranspose[row * 3 + column]
+                = stereoR.at<double>(column, row);
+        }
+    }
+    for (int index = 0; index < 3; ++index) {
+        calibration->stereoTranslation[index] = stereoT.at<double>(index);
+    }
+    copyMatrix3x3(R1, &calibration->leftRectificationRotation);
+
+    return loadGlassModel(storage, stereoR, calibration, errorMessage);
 }
 
 bool validateImages(const ThreeFrequencyFourStepImages& images,
@@ -527,12 +666,25 @@ bool ThreeFrequencyFourStepReconstructor::buildCoordinateLut(
     const std::string& calibrationXml,
     std::string* errorMessage)
 {
-    if (impl_ == nullptr || impl_->cudaContext == nullptr) {
-        setError(errorMessage, "无法创建CUDA算法上下文。");
+    return buildCoordinateLut(imageSize, imageSize, calibrationXml, errorMessage,
+                              nullptr);
+}
+
+bool ThreeFrequencyFourStepReconstructor::buildCoordinateLut(
+    const cv::Size& leftSize, const cv::Size& rightSize,
+    const std::string& calibrationXml, std::string* errorMessage,
+    ThreeFrequencyFourStepCalibrationInfo* info)
+{
+    if (info != nullptr) {
+        *info = ThreeFrequencyFourStepCalibrationInfo{};
+    }
+    if (leftSize.width <= 0 || leftSize.height <= 0 || rightSize.width <= 0
+        || rightSize.height <= 0) {
+        setError(errorMessage, "左右图像尺寸必须有效，才能建立坐标LUT。");
         return false;
     }
-    if (imageSize.width <= 0 || imageSize.height <= 0) {
-        setError(errorMessage, "建立坐标LUT需要有效的原始图像尺寸。");
+    if (impl_ == nullptr || impl_->cudaContext == nullptr) {
+        setError(errorMessage, "无法创建CUDA算法上下文。");
         return false;
     }
     if (calibrationXml.empty()) {
@@ -540,29 +692,55 @@ bool ThreeFrequencyFourStepReconstructor::buildCoordinateLut(
         return false;
     }
 
+    const cv::Size canvas(std::max(leftSize.width, rightSize.width),
+                          std::max(leftSize.height, rightSize.height));
     cuda_backend::Calibration calibration;
-    if (!loadCalibration(calibrationXml, imageSize, &calibration, errorMessage)) {
+    if (!loadCalibration(calibrationXml, canvas, &calibration, errorMessage)) {
         return false;
     }
-    return cuda_backend::buildCoordinateLut(
-        impl_->cudaContext,
-        imageSize.width,
-        imageSize.height,
-        calibration,
-        errorMessage);
+    if (!cuda_backend::buildCoordinateLut(
+            impl_->cudaContext, canvas.width, canvas.height, calibration,
+            errorMessage)) {
+        return false;
+    }
+
+    if (info != nullptr && calibration.glass.enabled) {
+        constexpr double radiansToDegrees = 57.2957795130823208768;
+        info->glassRefraction = true;
+        info->refractiveIndex = 1.0 / calibration.glass.eta;
+        info->thickness = calibration.glass.thickness;
+        for (int side = 0; side < kCameraCount; ++side) {
+            const auto& axis = calibration.glass.normal[side];
+            info->glassNormal[side] = axis;
+            const double clamped = std::min(1.0, std::max(-1.0, axis[2]));
+            info->glassTiltDegrees[side] = std::acos(clamped) * radiansToDegrees;
+            double azimuth = std::atan2(axis[1], axis[0]) * radiansToDegrees;
+            if (azimuth < 0.0) {
+                azimuth += 360.0;
+            }
+            info->glassAzimuthDegrees[side] = azimuth;
+        }
+        // 同一块平板：normal2 应等于 R·normal1，这里用保存的 Rᵀ 还原 R。
+        std::array<double, 3> rotated{};
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column) {
+                rotated[row] += calibration.stereoRotationTranspose[column * 3 + row]
+                    * calibration.glass.normal[0][column];
+            }
+        }
+        const double dot = std::min(1.0, std::max(-1.0,
+            rotated[0] * calibration.glass.normal[1][0]
+            + rotated[1] * calibration.glass.normal[1][1]
+            + rotated[2] * calibration.glass.normal[1][2]));
+        info->axisConsistencyDegrees = std::acos(dot) * radiansToDegrees;
+    }
+    return true;
 }
 
-bool ThreeFrequencyFourStepReconstructor::buildCoordinateLut(
-    const cv::Size& leftSize, const cv::Size& rightSize,
-    const std::string& calibrationXml, std::string* errorMessage)
+bool ThreeFrequencyFourStepReconstructor::hasGlassRefraction() const
 {
-    if (leftSize.width <= 0 || leftSize.height <= 0 || rightSize.width <= 0 || rightSize.height <= 0) {
-        setError(errorMessage, "左右图像尺寸必须有效，才能建立坐标LUT。");
-        return false;
-    }
-    return buildCoordinateLut(cv::Size(std::max(leftSize.width, rightSize.width),
-                                      std::max(leftSize.height, rightSize.height)),
-                              calibrationXml, errorMessage);
+    return impl_ != nullptr && impl_->cudaContext != nullptr
+        && cuda_backend::hasGlassRefraction(impl_->cudaContext);
 }
 
 bool ThreeFrequencyFourStepReconstructor::hasCoordinateLut(
@@ -621,6 +799,25 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
         return false;
     }
 
+    // 折射模式下第二匹配坐标就是投影 Y，几何量只出现在三角化，因此只支持双相位；
+    // 一阶极线亚像素方法假定极线是直线，同样不成立。
+    const bool glassRefraction = options.useGlassRefraction
+        && cuda_backend::hasGlassRefraction(impl_->cudaContext);
+    if (glassRefraction) {
+        if (options.matchingMode != ThreeFrequencyFourStepMatchingMode::DualPhase) {
+            setError(errorMessage,
+                     "带玻璃折射的标定只支持横竖双相位匹配（每侧 24 张或 6 张 TIFF）；"
+                     "请先切换匹配方式。");
+            return false;
+        }
+        if (options.subpixelMethod != SubpixelRefinementMethod::CentralDifference) {
+            setError(errorMessage,
+                     "带玻璃折射的标定不支持一阶极线亚像素方法（折射后极线不是直线）；"
+                     "请改为一阶雅可比。");
+            return false;
+        }
+    }
+
     const int directionCount
         = options.matchingMode == ThreeFrequencyFourStepMatchingMode::DualPhase
             ? kDirectionCount : 1;
@@ -658,6 +855,7 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     cuda_backend::MatchParameters cudaParameters
         = makeCudaParameters(options);
     cudaParameters.useWrappedPhases = images.inputKind == ThreeFrequencyInputKind::WrappedPhase;
+    cudaParameters.useGlassRefraction = glassRefraction;
 
     const std::array<cuda_backend::ImageRegion, kCameraCount> cudaRegions{{
         {regions[0].x, regions[0].y, regions[0].width, regions[0].height},

@@ -27,8 +27,7 @@ derived from E matches A/calibrate/stereoParams.mat to floating-point noise.
 
 Usage
 -----
-    python export_glass_calibration.py [--joint PATH] [--dataset DIR]
-                                       [--reference-depth MM] [--dry-run]
+    python export_glass_calibration.py [--joint PATH] [--dataset DIR] [--dry-run]
 """
 
 from __future__ import annotations
@@ -116,7 +115,7 @@ def vector_rows(vector):
     return np.asarray(vector, dtype=float).reshape(-1, 1)
 
 
-def build_xml(parameters, reference_depth):
+def build_xml(parameters):
     lines = ['<?xml version="1.0"?>', "<opencv_storage>"]
     lines.append(matrix_xml("K1", 3, 3, parameters["K1"]))
     lines.append(matrix_xml("D1", 1, 5, parameters["D1"].reshape(1, 5)))
@@ -124,13 +123,13 @@ def build_xml(parameters, reference_depth):
     lines.append(matrix_xml("D2", 1, 5, parameters["D2"].reshape(1, 5)))
     lines.append(matrix_xml("R", 3, 3, parameters["R"]))
     lines.append(matrix_xml("T", 3, 1, vector_rows(parameters["T"])))
+    # Presence of the Glass node is what switches the program to the refraction
+    # model; there is no pinhole-through-glass variant.
     lines.append("   <Glass>")
-    lines.append("      <model>refraction</model>")
     lines.append(f"      <refractiveIndex>{parameters['n']:.15g}</refractiveIndex>")
     lines.append(f"      <thickness>{parameters['d']:.15g}</thickness>")
     lines.append(matrix_xml("normal1", 3, 1, vector_rows(parameters["normal1"])))
     lines.append(matrix_xml("normal2", 3, 1, vector_rows(parameters["normal2"])))
-    lines.append(f"      <referenceDepth>{reference_depth:.15g}</referenceDepth>")
     lines.append("      <source>JT</source>")
     lines.append(
         f"      <normalUncertaintyDeg>{NORMAL_SIGMA_DEG[parameters['station']]:.15g}"
@@ -158,14 +157,13 @@ def probe_with_opencv(path, station):
         glass = storage.getNode("Glass")
         index = glass.getNode("refractiveIndex").real() if not glass.empty() else float("nan")
         node_normal = glass.getNode("normal1").mat() if not glass.empty() else None
-        model = glass.getNode("model").string() if not glass.empty() else ""
         if missing:
             return f"FAIL missing {missing}"
         if node_normal is None or node_normal.shape != (3, 1):
             return "FAIL Glass.normal1"
         return (
             f"OK  K1[0,0]={found['K1'][0, 0]:.6f} T={found['T'].ravel()} "
-            f"n={index:.6g} model={model} normal1={np.asarray(node_normal).ravel()}"
+            f"n={index:.6g} normal1={np.asarray(node_normal).ravel()}"
         )
     finally:
         storage.release()
@@ -197,7 +195,6 @@ def main(argv=None):
     default_root = r"D:\mywork\structure_light\dataset"
     parser.add_argument("--joint", default=os.path.join(default_root, "标定结果", "联合标定结果.mat"))
     parser.add_argument("--dataset", default=default_root)
-    parser.add_argument("--reference-depth", type=float, default=1100.0)
     parser.add_argument("--dry-run", action="store_true")
     arguments = parser.parse_args(argv)
 
@@ -209,7 +206,7 @@ def main(argv=None):
     failures = 0
     for station in STATIONS:
         parameters = station_parameters(model, station)
-        text = build_xml(parameters, arguments.reference_depth)
+        text = build_xml(parameters)
         target = os.path.join(arguments.dataset, station, "calibrate", "glass_cal_JT.xml")
         print(f"===== station {station}")
         print(f"  K1 fx={parameters['K1'][0,0]:.6f} cx={parameters['K1'][0,2]:.6f} "

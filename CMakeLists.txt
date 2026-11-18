@@ -85,3 +85,10 @@ add_subdirectory(modules/algorithm)
 add_subdirectory(modules/display)
 add_subdirectory(modules/ui)
 add_subdirectory(app)
+
+# Headless regression harnesses (offline reconstruction) are opt-in so the
+# shipped build targets are unchanged.
+option(STRUCTURE_LIGHT_BUILD_HARNESS "Build the headless testcodes harnesses" OFF)
+if(STRUCTURE_LIGHT_BUILD_HARNESS)
+    add_subdirectory(testcodes)
+endif()

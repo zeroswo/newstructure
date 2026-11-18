@@ -153,6 +153,8 @@ private:
     int loadedImageCount_ = 0;
     bool imagesLoaded_ = false;
     bool coordinateLutAvailable_ = false;
+    /** @brief 当前坐标 LUT 由含玻璃折射组的标定建立：锁定双相位并改用折射三角化。 */
+    bool glassRefractionActive_ = false;
     bool reconstructionRunning_ = false;
     BackgroundTask backgroundTask_;
 };
