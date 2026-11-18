@@ -1,10 +1,6 @@
 # 在 VS Code 中打开本项目
 
-直接在 VS Code 选择“文件 → 打开文件夹”，打开：
-
-```text
-D:\codexwork\structure_light\newstructure
-```
+在 VS Code 中选择“文件 → 打开文件夹”，打开当前工作区中的 `newstructure` 项目目录。
 
 配置文件全部位于本项目的 .vscode 目录，不依赖外部 .code-workspace 文件。
 
@@ -39,7 +35,7 @@ Qt 的 .ui 文件可用 D:/QT/5.15.2/msvc2019_64/bin/designer.exe 编辑。
 2. 顶部选择“结构光（Debug）”。
 3. 按 F5 开始调试；按 Ctrl+F5 正常运行。
 
-启动前会自动执行 build-qt-debug，初始化 MSVC 环境并编译 structure_light 目标；首次缺少构建目录时会先配置 CMake。Ctrl+Shift+B 也会执行同一个构建任务。
+启动前会自动执行 build-qt-debug，初始化 MSVC 环境并编译 structure_light 目标。首次构建或搬迁项目后，任务会自动重新配置 CMake。Ctrl+Shift+B 也会执行同一个构建任务。
 
 该启动配置固定使用 Debug，自动设置 Qt、CUDA、OpenCV、PCL 及适用的硬件 SDK 运行库路径。无需安装 Code Runner。调试器由已安装的 Microsoft C/C++ 扩展提供。
 
