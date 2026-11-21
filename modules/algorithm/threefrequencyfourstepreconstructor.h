@@ -58,10 +58,15 @@ struct ThreeFrequencyFourStepDirectionOptions
     std::array<int, 3> fringePeriods{{24, 26, 28}};
     bool rejectInconsistentMiddleFrequencyOrder = true; ///< T2由两组一阶绝对相位解出的级次不同时是否判死。
     bool enableHeterodyneResidualRejection = true; ///< 是否回代三路相位并按最大圆周残差判死。
-    double maximumHeterodyneResidualRadians = 0.2;
+    double maximumHeterodyneResidualRadians = 0.25;
     bool enableModulationRegionSelection = true; ///< 三频保留8连通域的共同外接矩形取交集。
-    double modulationRegionThreshold = 10.0; ///< 仅用于区域生成，不逐点筛除矩形内部像素。
+    double modulationRegionThreshold = 10.0; ///< 四步调制度幅值，供自动 ROI 和逐像素过滤使用。
     double minimumComponentRelativeSize = 0.3; ///< 丢弃点数小于最大连通域该比例的域，[0,1]。
+};
+
+enum class ThreeFrequencyFourStepPreset {
+    Optimized,
+    Fast
 };
 
 /**
@@ -73,7 +78,7 @@ struct ThreeFrequencyFourStepDirectionOptions
 struct ThreeFrequencyFourStepOptions
 {
     ThreeFrequencyFourStepMatchingMode matchingMode
-        = ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
+        = ThreeFrequencyFourStepMatchingMode::DualPhase;
     std::array<ThreeFrequencyFourStepDirectionOptions, 2> directions{};
     double projectorCoordinateBinSizePixels = 3.5;
     std::array<double, 2> projectorCoordinateSearchRadiusPixels{{3.5, 3.5}};
@@ -82,24 +87,47 @@ struct ThreeFrequencyFourStepOptions
     // Explicit metadata is required when diagnostics put horizontal images in slot 0.
     std::array<FringeOrientation, 2> fringeOrientations{{FringeOrientation::Vertical,
                                                        FringeOrientation::Horizontal}};
-    PhaseEnhancementOptions phaseEnhancement; ///< 原始C/S→按选定顺序增强→统一合成包相位，再三频外差。
-    SubpixelRefinementMethod subpixelMethod = SubpixelRefinementMethod::CentralDifference;
+    PhaseEnhancementOptions phaseEnhancement = [] {
+        PhaseEnhancementOptions options;
+        options.enableSwt = true;
+        options.swtLevels = 5;
+        options.swtStrength = 2.5;
+        return options;
+    }(); ///< 原始C/S→按选定顺序增强→统一合成包相位，再三频外差。
+    SubpixelRefinementMethod subpixelMethod = SubpixelRefinementMethod::SymmetricRefractedLM;
+    RefractiveOptimizationOptions refractiveOptimization;
     bool retainMatchDiagnostics = true; ///< 逐像素索引和代价回传；关闭时仍回传匹配计数。
     bool retainOrganizedPointMap = false; ///< Optional diagnostic XYZ indexed by left ROI pixel.
     /**
-     * @brief 标定文件含 Glass 组时是否启用折射模型。
+     * @brief 本分支要求为 true，且标定文件必须含有效 Glass 组。
      *
      * 启用后哈希网格第二轴改为投影 Y，匹配只比较两个投影坐标，三角化在折射
      * 光线上求交；此时只支持横竖双相位（每侧 24 张或 6 张 TIFF），单方向与
-     * 一阶极线亚像素方法都会被拒绝。文件不含 Glass 组时该开关无作用。
+     * 一阶极线亚像素方法都会被拒绝。关闭此开关或不含 Glass 组时拒绝重建。
      */
     bool useGlassRefraction = true;
+    bool enablePixelModulationFilter = false; ///< 按原始四步条纹调制度筛除像素。
+    bool collectTimings = false;
+};
+
+/// 预设仅提供初值，重建时按传入参数执行。
+ThreeFrequencyFourStepOptions threeFrequencyFourStepPreset(ThreeFrequencyFourStepPreset preset);
+
+struct ThreeFrequencyFourStepTimings
+{
+    double totalMs = 0.0;
+    double roiAndPackingMs = 0.0;
+    float uploadMs = 0.0F;
+    float phaseAndHeterodyneMs = 0.0F;
+    float matchingMs = 0.0F;
+    float subpixelMs = 0.0F;
+    float triangulationMs = 0.0F; ///< 折射三阶段中，包含优化与三角化的整个 CUDA 内核。
 };
 
 /**
  * @brief 标定文件解析出的折射信息，供界面提示、日志与参数校验使用。
  *
- * glassRefraction 为 false 时其余字段无意义。倾角是法向与光轴的夹角，方位角
+ * glassRefraction 为 false 时折射字段无意义。倾角是法向与光轴的夹角，方位角
  * 是法向在图像平面内投影的方向，均以度为单位。
  */
 struct ThreeFrequencyFourStepCalibrationInfo
@@ -111,6 +139,7 @@ struct ThreeFrequencyFourStepCalibrationInfo
     std::array<double, 2> glassTiltDegrees{};
     std::array<double, 2> glassAzimuthDegrees{};
     double axisConsistencyDegrees = 0.0; ///< ∠(normal2, R·normal1)
+    std::array<double, 9> leftRectificationRotation{}; ///< 行优先 R1，物理左相机到矫正左相机。
 };
 
 /** @brief 标定坐标系中的一个三维点，长度单位与标定平移向量T一致。 */
@@ -139,7 +168,7 @@ struct ThreeFrequencyFourStepRorStatistics
 /**
  * @brief CUDA投影坐标匹配与三维重建结果。
  *
- * retainMatchDiagnostics开启时，rightIndexForLeft[p]保存左侧输入区域像素p粗匹配到的右侧输入区域线性索引；
+ * retainMatchDiagnostics开启时，rightIndexForLeft[p]保存左侧像素p选用的右侧整数锚点线性索引；
  * -1表示该像素未通过三频解算检查，或所选二维特征邻域内没有满足阈值的候选。局部整数坐标
  * 可由index%rightWidth和index/rightWidth恢复，再加rightOriginX/rightOriginY得到原图
  * 坐标。极线模式下matchCost保存投影X误差除以投影坐标搜索半径后的值，范围为
@@ -168,6 +197,8 @@ struct ThreeFrequencyFourStepResult
      * 成功率为该数/matchedCount()，包含零偏移解；不以最终三维点数为分母。
      */
     std::size_t subpixelRefinedCount = 0;
+    std::array<std::uint32_t, kRefractiveDiagnosticCount> refractiveDiagnostics{};
+    ThreeFrequencyFourStepTimings timings;
 
     /** @return 粗匹配成功像素数，含未请求逐像素诊断的情况。 */
     std::size_t matchedCount() const;
@@ -243,7 +274,7 @@ public:
      * @brief 使用标定文件在GPU上建立左右相机整幅图像的去畸变/极线坐标LUT。
      * @param imageSize 原始左右图像尺寸。
      * @param calibrationXml OpenCV FileStorage格式XML，字段为K1、D1、K2、D2、R、T，
-     *        可选Glass折射组（refractiveIndex、thickness、normal1、normal2）。
+     *        必需Glass折射组（refractiveIndex、thickness、normal1、可选normal2）。
      * @param errorMessage 可选错误说明。
      */
     bool buildCoordinateLut(const cv::Size& imageSize,

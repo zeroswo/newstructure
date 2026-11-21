@@ -5,8 +5,43 @@
 
 enum class SubpixelRefinementMethod {
     CentralDifference = 0,
-    EpipolarPlane1D = 3
+    EpipolarPlane1D = 3,
+    RefractedRayDistance = 4,
+    BidirectionalRayMean = 5,
+    SymmetricRefractedLM = 6
 };
+
+// Distances inherit calibration T's unit (normally mm); phase values are decoded
+// projector coordinates in pixels.
+struct RefractiveOptimizationOptions {
+    bool reciprocalCheck = false;
+    int reciprocalRadiusPixels = 1; // Chebyshev radius: 1 includes the 8 neighbors.
+    int maximumIterations = 50;
+    double initialDamping = 1.0e-3;
+    double differenceStep = 0.01;
+    double maximumStep = 5.0;
+    double stepTolerance = 1.0e-4;
+    // Acceptance parameters for the earlier single-ray and ray-mean modes.
+    double maximumPixelOffset = 1.0;
+    double maximumPhaseResidual = 1.0;
+    double maximumInitializationDistance = 2.0;
+    double maximumCoordinateJump = 10.0;
+    double leftPhaseSigma = 1.0;
+    double rightPhaseSigma = 1.0;
+    int initialSearchSamples = 21;
+    double initialSearchRadius = 5.0;
+    // Optional quality filters in the staged reconstruction path.
+    bool enableQualityGates = true;
+    bool tryCoarseAlternatives = true;
+};
+
+// Stages 0..9, solver failures 10..16, initial-search attempts/rescues 17..18.
+// In the staged mode, 0 counts coarse candidates, 3 successful ray points,
+// 6 successful symmetric points and 9 all emitted points including fallbacks.
+constexpr int kCoarseCandidateRetries = 19;
+constexpr int kCoarseCandidateReplacements = 20;
+constexpr int kCoarseCandidateRescues = 21;
+constexpr int kRefractiveDiagnosticCount = 22;
 
 #ifdef __CUDACC__
 #define PLANE_HD __host__ __device__

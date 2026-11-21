@@ -98,8 +98,8 @@ inline bool readCamera(const QString& path, const QString& label, Camera* phases
         if (a.key != b.key) return a.key < b.key;
         return QString::compare(a.file.fileName(), b.file.fileName(), Qt::CaseInsensitive) < 0;
     });
-    if (candidates.size() != 3 && candidates.size() < 6) {
-        *error = QStringLiteral("%1需要 3 张或 6 张数字编号 TIFF 包裹相位；当前有 %2 张。")
+    if (candidates.size() < 6) {
+        *error = QStringLiteral("%1需要 6 张数字编号 TIFF 双方向包裹相位（先Y后X）；当前有 %2 张。")
             .arg(label).arg(candidates.size());
         return false;
     }

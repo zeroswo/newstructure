@@ -16,6 +16,7 @@
 #include <vector>
 
 class PhaseEnhancementEditor;
+class RefractiveOptimizationEditor;
 class ImageView;
 class ThreeFrequencyFourStepReconstructor;
 class QCheckBox;
@@ -182,6 +183,7 @@ private:
     QLineEdit* calibrationEdit_ = nullptr;
     QPushButton* calibrationBrowseButton_ = nullptr;
     QComboBox* subpixelMethodCombo_ = nullptr;
+    RefractiveOptimizationEditor* refractiveOptimizationEditor_ = nullptr;
     std::array<QDoubleSpinBox*, 2> matchingRadiusSpinBoxes_{};
     QDoubleSpinBox* epipolarRadiusSpinBox_ = nullptr;
     QSpinBox* pointWindowSpinBox_ = nullptr;
@@ -223,6 +225,8 @@ private:
     std::array<QImage, 24> leftImages_;
     std::array<QImage, 24> rightImages_;
     std::array<QRect, 2> cameraRois_;
+    bool bladeRoiProfileActive_ = false;
+    std::array<bool, 2> priorAutomaticRoi_{{true, true}};
     std::vector<DisplayMap> displayMaps_;
     std::unique_ptr<ThreeFrequencyFourStepReconstructor> reconstructor_;
     int loadedImageCount_ = 0;

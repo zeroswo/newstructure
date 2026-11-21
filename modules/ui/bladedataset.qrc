@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/measurement">
+        <file alias="blade_roi.json">../../testcodes/dataset_blade_roi.json</file>
+    </qresource>
+</RCC>

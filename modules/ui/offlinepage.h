@@ -14,10 +14,12 @@
 #include <vector>
 
 class PhaseEnhancementEditor;
+class RefractiveOptimizationEditor;
 class ImageView;
 class PointCloudViewer;
 class ThreeFrequencyFourStepReconstructor;
 enum class SubpixelRefinementMethod;
+enum class ThreeFrequencyFourStepPreset;
 struct ThreeFrequencyFourStepResult;
 struct ThreeFrequencyFourStepRorOptions;
 struct ThreeFrequencyFourStepRorStatistics;
@@ -47,6 +49,7 @@ public:
 private:
     friend struct TiffPhaseUiTest;
     bool phaseInputMode() const;
+    void loadReconstructionPreset(ThreeFrequencyFourStepPreset preset);
     void switchInputMode();
     void buildUi();
     QWidget* createPathPanel(QWidget* parent);
@@ -104,6 +107,7 @@ private:
     PhaseEnhancementEditor* phaseEnhancementEditor_ = nullptr;
     QCheckBox* manualRoiCheckBox_ = nullptr;
     QCheckBox* modulationRegionCheckBox_ = nullptr;
+    QCheckBox* pixelModulationCheckBox_ = nullptr;
     QDoubleSpinBox* componentRelativeSizeSpinBox_ = nullptr;
     QLabel* manualRoiStatusLabel_ = nullptr;
     QLabel* projectorYModulationLabel_ = nullptr;
@@ -112,8 +116,10 @@ private:
     std::array<QDoubleSpinBox*, 2> projectorCoordinateSearchRadiusSpinBoxes_{{nullptr, nullptr}};
     QLabel* secondCoordinateSearchRadiusLabel_ = nullptr;
     QPushButton* reconstructButton_ = nullptr;
+    QComboBox* reconstructionPresetCombo_ = nullptr;
     QComboBox* parameterModeCombo_ = nullptr;
     QComboBox* subpixelMethodCombo_ = nullptr;
+    RefractiveOptimizationEditor* refractiveOptimizationEditor_ = nullptr;
     QStackedWidget* parameterStack_ = nullptr;
     QDoubleSpinBox* rorHorizontalRadiusSpinBox_ = nullptr;
     QDoubleSpinBox* rorVerticalRadiusSpinBox_ = nullptr;
@@ -142,10 +148,14 @@ private:
     std::array<cv::Rect, 6> leftPhaseRegions_, rightPhaseRegions_;
     std::array<QImage, 24> leftImages_;
     std::array<QImage, 24> rightImages_;
+    std::array<QImage, 24> leftGrayscaleImages_;
+    std::array<QImage, 24> rightGrayscaleImages_;
     std::array<QString, 24> leftImageFileNames_;
     std::array<QString, 24> rightImageFileNames_;
     QRect leftRoi_;
     QRect rightRoi_;
+    bool bladeRoiProfileActive_ = false;
+    bool priorAutomaticRoi_ = true;
     std::shared_ptr<const std::vector<ThreeFrequencyFourStepPoint>> pointCloudForExport_;
     std::size_t rawPointCount_ = 0;
     std::size_t currentPointCount_ = 0;

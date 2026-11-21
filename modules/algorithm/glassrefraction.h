@@ -95,6 +95,28 @@ GLASS_HD inline bool directionFromRectified(const double inverseRectificationH[9
     return finite(direction[0]) && finite(direction[1]) && finite(direction[2]);
 }
 
+GLASS_HD inline bool refractionCosines(const Plate& plate, const double direction[3],
+                                       double& incidentCosine, double& refractedCosine)
+{
+    if (!plate.valid()) {
+        return false;
+    }
+    incidentCosine = direction[0] * plate.normal[0]
+        + direction[1] * plate.normal[1]
+        + direction[2] * plate.normal[2];
+    // 光线必须朝物方传播；掠射或反向时判死。
+    if (!finite(incidentCosine) || incidentCosine <= 1.0e-9) {
+        return false;
+    }
+    const double eta = plate.eta;
+    const double sin2 = eta * eta * (1.0 - incidentCosine * incidentCosine);
+    if (!finite(sin2) || sin2 >= 1.0) {
+        return false;
+    }
+    refractedCosine = squareRoot(1.0 - sin2);
+    return true;
+}
+
 /**
  * @brief 由出射方向求玻璃外那一段直线的起点。
  *
@@ -106,22 +128,11 @@ GLASS_HD inline bool emergentRay(const Plate& plate,
                                  double origin[3],
                                  double* axisHeight = nullptr)
 {
-    if (!plate.valid()) {
-        return false;
-    }
-    const double c1 = direction[0] * plate.normal[0]
-        + direction[1] * plate.normal[1]
-        + direction[2] * plate.normal[2];
-    // 光线必须朝物方传播；掠射或反向时判死。
-    if (!finite(c1) || c1 <= 1.0e-9) {
+    double c1, c2;
+    if (!refractionCosines(plate, direction, c1, c2)) {
         return false;
     }
     const double eta = plate.eta;
-    const double sin2 = eta * eta * (1.0 - c1 * c1);
-    if (!finite(sin2) || sin2 >= 1.0) {
-        return false;
-    }
-    const double c2 = squareRoot(1.0 - sin2);
     const double travel = plate.thickness / c2;
     // v2 = η·v + (c2 - η·c1)·n̂，出射方向仍是 v，起点 O = (d/c2)·v2。
     const double bend = c2 - eta * c1;
@@ -131,6 +142,23 @@ GLASS_HD inline bool emergentRay(const Plate& plate,
     if (axisHeight != nullptr) {
         *axisHeight = plate.thickness - plate.thickness * eta * c1 / c2;
     }
+    return finite(origin[0]) && finite(origin[1]) && finite(origin[2]);
+}
+
+/** @brief 取出射直线与玻璃法向轴的交点，双光线最近点求解可直接使用。 */
+GLASS_HD inline bool emergentRayOnNormalAxis(const Plate& plate,
+                                             const double direction[3],
+                                             double origin[3])
+{
+    double c1, c2;
+    if (!refractionCosines(plate, direction, c1, c2)) {
+        return false;
+    }
+    // The glass-exit point differs from this origin by (d * eta / c2) * direction.
+    const double height = plate.thickness * (1.0 - plate.eta * c1 / c2);
+    origin[0] = height * plate.normal[0];
+    origin[1] = height * plate.normal[1];
+    origin[2] = height * plate.normal[2];
     return finite(origin[0]) && finite(origin[1]) && finite(origin[2]);
 }
 
@@ -164,7 +192,8 @@ GLASS_HD inline void transformToLeft(const double rotationTranspose[9],
  */
 GLASS_HD inline bool intersectRays(const double origin1[3], const double direction1[3],
                                    const double origin2[3], const double direction2[3],
-                                   double point[3], double* distance = nullptr)
+                                   double point[3], double* distance = nullptr,
+                                   bool rejectNearParallel = true)
 {
     const double w[3] = {origin1[0] - origin2[0], origin1[1] - origin2[1],
                          origin1[2] - origin2[2]};
@@ -173,8 +202,8 @@ GLASS_HD inline bool intersectRays(const double origin1[3], const double directi
     const double d = direction1[0] * w[0] + direction1[1] * w[1] + direction1[2] * w[2];
     const double e = direction2[0] * w[0] + direction2[1] * w[1] + direction2[2] * w[2];
     const double denominator = 1.0 - b * b;
-    // 两条光线几乎平行时视线方向不可靠，直接判死，交给上层统计。
-    if (!finite(denominator) || denominator <= 1.0e-9) {
+    // With the quality gate disabled, only require a nonsingular system.
+    if (!finite(denominator) || denominator <= (rejectNearParallel ? 1.0e-9 : 0.0)) {
         return false;
     }
     const double first = (b * e - d) / denominator;

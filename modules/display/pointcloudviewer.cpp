@@ -35,6 +35,7 @@ struct PointCloudViewer::PreparedCloud
 {
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud{new pcl::PointCloud<pcl::PointXYZ>};
     std::size_t inputPointCount = 0;
+    DepthRange depthRange = DepthRange::Reconstruction;
 };
 
 PointCloudViewer::PointCloudViewer(QWidget* parent)
@@ -76,10 +77,11 @@ void PointCloudViewer::setStatusText(const QString& text)
 }
 
 std::shared_ptr<PointCloudViewer::PreparedCloud> PointCloudViewer::preparePointCloud(
-    const std::vector<QVector3D>& points)
+    const std::vector<QVector3D>& points, DepthRange depthRange)
 {
     auto prepared = std::make_shared<PreparedCloud>();
     prepared->inputPointCount = points.size();
+    prepared->depthRange = depthRange;
     auto& cloud = *prepared->cloud;
     cloud.reserve(points.size());
 
@@ -91,8 +93,8 @@ std::shared_ptr<PointCloudViewer::PreparedCloud> PointCloudViewer::preparePointC
 
         // Keep the viewer's depth gate aligned with the reconstruction kernel.
         // This copy is filtered for display without modifying the stored result.
-        if (point.z() <= kMinimumDisplayDepth
-            || point.z() > kMaximumDisplayDepth) {
+        if (depthRange == DepthRange::Reconstruction
+            && (point.z() <= kMinimumDisplayDepth || point.z() > kMaximumDisplayDepth)) {
             continue;
         }
 
@@ -110,6 +112,13 @@ void PointCloudViewer::setPointCloud(std::shared_ptr<PreparedCloud> points)
     inputPointCount_ = points->inputPointCount;
     impl_->cloud = std::move(points->cloud);
     displayPointCount_ = impl_->cloud->size();
+
+    if (points->depthRange == DepthRange::Unrestricted) {
+        statusText_ = tr("显示 %1 个点，按物体坐标系 Z 值着色").arg(displayPointCount_);
+        fitToView();
+        update();
+        return;
+    }
 
     if (displayPointCount_ == 0) {
         closeVisualizer();

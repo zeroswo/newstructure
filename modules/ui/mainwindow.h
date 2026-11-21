@@ -31,6 +31,7 @@ private:
     QStackedWidget* pages_ = nullptr;
     QPushButton* offlineButton_ = nullptr;
     QPushButton* developerTestButton_ = nullptr;
+    QPushButton* pointCloudStitchButton_ = nullptr;
 };
 
 #endif // MAINWINDOW_H

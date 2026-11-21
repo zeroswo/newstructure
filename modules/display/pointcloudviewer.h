@@ -21,7 +21,9 @@ public:
 
     void setStatusText(const QString& text);
     struct PreparedCloud;
-    static std::shared_ptr<PreparedCloud> preparePointCloud(const std::vector<QVector3D>& points);
+    enum class DepthRange { Reconstruction, Unrestricted };
+    static std::shared_ptr<PreparedCloud> preparePointCloud(
+        const std::vector<QVector3D>& points, DepthRange depthRange = DepthRange::Reconstruction);
     void setPointCloud(std::shared_ptr<PreparedCloud> points);
     void clearPointCloud(const QString& statusText = QString());
     void fitToView();

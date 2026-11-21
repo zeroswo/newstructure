@@ -6,7 +6,7 @@
 inline QString measurementPageStyle()
 {
     return QStringLiteral(
-        "#offlineContent, #developerContent { background: #f8fafc; }"
+        "#offlineContent, #developerContent, #stitchContent { background: #f8fafc; }"
         "#pageTitle { font-size: 26px; font-weight: 600; color: #1f2933; }"
         "#pageSubtitle { font-size: 15px; color: #52606d; }"
         "#summaryLabel { color: #1f2933; font-weight: 500; }"

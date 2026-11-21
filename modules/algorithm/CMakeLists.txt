@@ -25,3 +25,7 @@ set_target_properties(algorithm PROPERTIES
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
 )
+
+add_library(pointcloud_stitching STATIC pointcloudstitch.h pointcloudstitch.cpp)
+target_include_directories(pointcloud_stitching PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(pointcloud_stitching PUBLIC Eigen3::Eigen PRIVATE pcl_kdtree)

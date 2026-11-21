@@ -1,4 +1,5 @@
 #include "threefrequencyfourstepreconstructor.h"
+
 #include "wrappedphaseinput.h"
 
 #include "threefrequencyfourstepcuda_p.h"
@@ -8,6 +9,7 @@
 #include <opencv2/core.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -54,9 +56,9 @@ void copyMatrix4x4(const cv::Mat& matrix, std::array<double, 16>* destination)
 }
 
 /**
- * @brief 读取可选的 Glass 折射组。
+ * @brief 读取本分支必需的 Glass 折射组。
  *
- * 没有 Glass 节点时保持纯针孔标定，行为与历史版本完全一致。存在时要求
+ * 本分支仅接受透玻璃双相位重建。Glass 组要求
  * refractiveIndex、thickness 与至少一个法向；normal2 缺省时按 R·normal1 推导，
  * 两者都给时校验一致性。法向以各相机自身坐标系表示，必须指向物方。
  */
@@ -66,7 +68,8 @@ bool loadGlassModel(cv::FileStorage& storage, const cv::Mat& stereoR,
 {
     const cv::FileNode glass = storage["Glass"];
     if (glass.empty() || !glass.isMap()) {
-        return true;
+        setError(errorMessage, "本分支仅支持透玻璃双相位重建，标定 XML 必须包含有效的 Glass 组。");
+        return false;
     }
 
     const double refractiveIndex = glass["refractiveIndex"].real();
@@ -509,8 +512,28 @@ bool validateOptions(const ThreeFrequencyFourStepOptions& options,
         return false;
     }
     if (options.subpixelMethod != SubpixelRefinementMethod::CentralDifference
-        && options.subpixelMethod != SubpixelRefinementMethod::EpipolarPlane1D) {
+        && options.subpixelMethod != SubpixelRefinementMethod::EpipolarPlane1D
+        && options.subpixelMethod != SubpixelRefinementMethod::RefractedRayDistance
+        && options.subpixelMethod != SubpixelRefinementMethod::BidirectionalRayMean
+        && options.subpixelMethod != SubpixelRefinementMethod::SymmetricRefractedLM) {
         setError(errorMessage, "未知的亚像素细化方法。");
+        return false;
+    }
+    const auto& o = options.refractiveOptimization;
+    const double positive[] = {o.initialDamping, o.differenceStep, o.maximumStep,
+        o.stepTolerance, o.maximumPixelOffset, o.maximumPhaseResidual,
+        o.maximumInitializationDistance, o.maximumCoordinateJump,
+        o.leftPhaseSigma, o.rightPhaseSigma, o.initialSearchRadius};
+    for (double value : positive) {
+        if (!std::isfinite(value) || value <= 0.0) {
+            setError(errorMessage, "折射优化的步长、阻尼、门限和噪声标准差必须为有限正数。");
+            return false;
+        }
+    }
+    if (o.maximumIterations < 1 || o.maximumIterations > 200
+        || o.reciprocalRadiusPixels < 0 || o.reciprocalRadiusPixels > 8
+        || o.initialSearchSamples < 1 || o.initialSearchSamples > 101) {
+        setError(errorMessage, "优化迭代次数须为1～200，往返半径为0～8像素，初值搜索采样数为1～101。");
         return false;
     }
     return validatePhaseEnhancement(options.phaseEnhancement, errorMessage);
@@ -614,6 +637,7 @@ cuda_backend::MatchParameters makeCudaParameters(
     parameters.phaseEnhancement = options.phaseEnhancement;
     parameters.fringeOrientations = options.fringeOrientations;
     parameters.subpixelMethod = options.subpixelMethod;
+    parameters.refractiveOptimization = options.refractiveOptimization;
     parameters.retainMatchDiagnostics = options.retainMatchDiagnostics;
     parameters.retainOrganizedPointMap = options.retainOrganizedPointMap;
     return parameters;
@@ -704,6 +728,9 @@ bool ThreeFrequencyFourStepReconstructor::buildCoordinateLut(
         return false;
     }
 
+    if (info != nullptr) {
+        info->leftRectificationRotation = calibration.leftRectificationRotation;
+    }
     if (info != nullptr && calibration.glass.enabled) {
         constexpr double radiansToDegrees = 57.2957795130823208768;
         info->glassRefraction = true;
@@ -766,6 +793,21 @@ void ThreeFrequencyFourStepReconstructor::clearCoordinateLut()
     }
 }
 
+ThreeFrequencyFourStepOptions threeFrequencyFourStepPreset(ThreeFrequencyFourStepPreset preset)
+{
+    ThreeFrequencyFourStepOptions options;
+    if (preset == ThreeFrequencyFourStepPreset::Fast) {
+        options.enablePixelModulationFilter = true;
+        options.phaseEnhancement = PhaseEnhancementOptions{};
+        options.subpixelMethod = SubpixelRefinementMethod::CentralDifference;
+        options.refractiveOptimization.tryCoarseAlternatives = false;
+        for (auto& direction : options.directions) {
+            direction.enableModulationRegionSelection = false;
+        }
+    }
+    return options;
+}
+
 bool ThreeFrequencyFourStepReconstructor::reconstruct(
     const ThreeFrequencyFourStepImages& images,
     const ThreeFrequencyFourStepOptions& requestedOptions,
@@ -773,6 +815,8 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     std::string* errorMessage)
 {
     const auto options = inputOptions(images, requestedOptions);
+    using Clock = std::chrono::steady_clock;
+    const auto start = options.collectTimings ? Clock::now() : Clock::time_point{};
     if (result == nullptr) {
         setError(errorMessage, "重建结果指针不能为空。");
         return false;
@@ -790,9 +834,16 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     result->pointCloudCount = 0;
     result->coarseMatchedCount = 0;
     result->subpixelRefinedCount = 0;
+    result->refractiveDiagnostics.fill(0);
+    result->timings = {};
 
     if (impl_ == nullptr || impl_->cudaContext == nullptr) {
         setError(errorMessage, "无法创建CUDA算法上下文。");
+        return false;
+    }
+    if (options.enablePixelModulationFilter
+        && images.inputKind != ThreeFrequencyInputKind::IntensityFourStep) {
+        setError(errorMessage, "逐像素调制度过滤需要四步原始条纹图。");
         return false;
     }
     if (!validateOptions(options, errorMessage)) {
@@ -801,8 +852,13 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
 
     // 折射模式下第二匹配坐标就是投影 Y，几何量只出现在三角化，因此只支持双相位；
     // 一阶极线亚像素方法假定极线是直线，同样不成立。
-    const bool glassRefraction = options.useGlassRefraction
-        && cuda_backend::hasGlassRefraction(impl_->cudaContext);
+    if (!options.useGlassRefraction
+        || !cuda_backend::hasGlassRefraction(impl_->cudaContext)) {
+        setError(errorMessage,
+                 "本分支仅支持透玻璃双相位重建：请加载含 Glass 组的标定并保持折射模型开启。");
+        return false;
+    }
+    const bool glassRefraction = true;
     if (glassRefraction) {
         if (options.matchingMode != ThreeFrequencyFourStepMatchingMode::DualPhase) {
             setError(errorMessage,
@@ -810,7 +866,7 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
                      "请先切换匹配方式。");
             return false;
         }
-        if (options.subpixelMethod != SubpixelRefinementMethod::CentralDifference) {
+        if (options.subpixelMethod == SubpixelRefinementMethod::EpipolarPlane1D) {
             setError(errorMessage,
                      "带玻璃折射的标定不支持一阶极线亚像素方法（折射后极线不是直线）；"
                      "请改为一阶雅可比。");
@@ -824,6 +880,7 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     cv::Size imageSize;
     int imageDepth = -1;
     std::array<cv::Rect, kCameraCount> regions{};
+    const auto roiStart = options.collectTimings ? Clock::now() : Clock::time_point{};
     if (!validateImages(images, directionCount, &imageSize, &imageDepth,
                         &regions, errorMessage)) {
         return false;
@@ -856,6 +913,16 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
         = makeCudaParameters(options);
     cudaParameters.useWrappedPhases = images.inputKind == ThreeFrequencyInputKind::WrappedPhase;
     cudaParameters.useGlassRefraction = glassRefraction;
+    cudaParameters.collectTimings = options.collectTimings;
+    if (options.enablePixelModulationFilter) {
+        for (int direction = 0; direction < directionCount; ++direction) {
+            // At this amplitude all 8-bit and 16-bit four-step inputs fail.
+            const double threshold = std::min(options.directions[direction].modulationRegionThreshold,
+                                              65535.0);
+            cudaParameters.minimumSquaredModulationAmplitude[direction]
+                = static_cast<float>(4.0 * threshold * threshold);
+        }
+    }
 
     const std::array<cuda_backend::ImageRegion, kCameraCount> cudaRegions{{
         {regions[0].x, regions[0].y, regions[0].width, regions[0].height},
@@ -863,6 +930,10 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     }};
 
     cuda_backend::Output cudaOutput;
+    if (options.collectTimings) {
+        result->timings.roiAndPackingMs
+            = std::chrono::duration<double, std::milli>(Clock::now() - roiStart).count();
+    }
     if (!cuda_backend::run(impl_->cudaContext,
                            cudaRegions,
                            packedImages.data(),
@@ -886,6 +957,16 @@ bool ThreeFrequencyFourStepReconstructor::reconstruct(
     result->pointCloudCount = cudaOutput.pointCloudCount;
     result->coarseMatchedCount = cudaOutput.coarseMatchedCount;
     result->subpixelRefinedCount = cudaOutput.subpixelRefinedCount;
+    result->refractiveDiagnostics = cudaOutput.refractiveDiagnostics;
+    if (options.collectTimings) {
+        result->timings.uploadMs = cudaOutput.uploadMs;
+        result->timings.phaseAndHeterodyneMs = cudaOutput.phaseAndHeterodyneMs;
+        result->timings.matchingMs = cudaOutput.matchingMs;
+        result->timings.subpixelMs = cudaOutput.subpixelMs;
+        result->timings.triangulationMs = cudaOutput.triangulationMs;
+        result->timings.totalMs
+            = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    }
     return true;
 }
 

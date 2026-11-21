@@ -1,6 +1,8 @@
 #include "developertestpage.h"
+#include "bladedatasetroi.h"
 #include "phaseinputio.h"
 #include "phaseenhancementeditor.h"
+#include "refractiveoptimizationeditor.h"
 #include "responsivepanels.h"
 #include "measurementpagestyle.h"
 #include "measurementparameterstack.h"
@@ -139,8 +141,8 @@ bool readCameraImages(const QString& directoryPath,
                               numericSortKey(file.completeBaseName())});
     }
     std::sort(candidates.begin(), candidates.end(), candidateLessThan);
-    if (candidates.size() < kImageCountPerDirection) {
-        *errorMessage = QStringLiteral("%1目录中只有 %2 张有效的数字编号 BMP 图像，至少需要 12 张。")
+    if (candidates.size() < kMaximumImageCount) {
+        *errorMessage = QStringLiteral("%1目录中只有 %2 张有效的数字编号 BMP 图像，双相位需要 24 张（先Y后X）。")
                             .arg(cameraName)
                             .arg(candidates.size());
         return false;
@@ -315,7 +317,7 @@ QWidget* DeveloperTestPage::createPathPanel(QWidget* parent)
     inputModeButton_ = new QPushButton(QStringLiteral("输入：BMP 原始条纹"), box);
     inputModeButton_->setObjectName(QStringLiteral("wrappedPhaseInputMode"));
     inputModeButton_->setCheckable(true);
-    inputModeButton_->setToolTip(QStringLiteral("切换为单通道浮点 TIFF 包裹相位，单位 rad；保留整图尺寸，NaN标记矩形ROI外围；每侧3张X或6张先Y后X，各组T1/T2/T3。切换后需重新读取。"));
+    inputModeButton_->setToolTip(QStringLiteral("切换为单通道浮点 TIFF 包裹相位，单位 rad；保留整图尺寸，NaN标记矩形ROI外围；每侧6张先Y后X，各组T1/T2/T3。切换后需重新读取。"));
     grid->addWidget(new QLabel(QStringLiteral("输入格式"), box), 1, 0);
     grid->addWidget(inputModeButton_, 1, 1, 1, 2);
     grid->addWidget(new QLabel(QStringLiteral("图像目录"), box), 0, 0);
@@ -374,7 +376,8 @@ QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
     matchingLayout->setSpacing(8);
     phaseModeButton_ = new QPushButton(QStringLiteral("输出方式：前 12 张 / 投影 X"), matchingParameters);
     phaseModeButton_->setCheckable(true);
-    phaseModeButton_->setToolTip(QStringLiteral("点击切换为 24 张横竖双方向相位图输出"));
+    phaseModeButton_->setChecked(true);
+    phaseModeButton_->setToolTip(QStringLiteral("每侧24张，先Y后X；本分支仅支持横竖双相位。"));
     matchingLayout->addWidget(phaseModeButton_);
     auto createDirectionBox = [this, matchingParameters](int direction, const QString& title) {
         auto* directionBox = new QGroupBox(title, matchingParameters);
@@ -402,7 +405,7 @@ QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
         residual->setDecimals(3);
         residual->setRange(0.001, 3.14159265358979323846);
         residual->setSingleStep(0.01);
-        residual->setValue(0.2);
+        residual->setValue(ThreeFrequencyFourStepDirectionOptions{}.maximumHeterodyneResidualRadians);
         residual->setSuffix(QStringLiteral(" rad"));
         residual->setToolTip(QStringLiteral("回代三个周期后的最大圆周相位残差"));
         residualSpinBoxes_[direction] = residual;
@@ -442,10 +445,10 @@ QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
     matchingForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
     subpixelMethodCombo_ = new QComboBox(matchingParameters);
     subpixelMethodCombo_->setObjectName(QStringLiteral("pointResidualSubpixelMethod"));
-    subpixelMethodCombo_->addItem(QStringLiteral("中心差分"), int(SubpixelRefinementMethod::CentralDifference));
-    subpixelMethodCombo_->addItem(QStringLiteral("一阶极线匹配"), int(SubpixelRefinementMethod::EpipolarPlane1D));
-    subpixelMethodCombo_->setCurrentIndex(3);
-    matchingForm->addRow(QStringLiteral("亚像素匹配"), subpixelMethodCombo_);
+    subpixelMethodCombo_->addItem(QStringLiteral("一阶雅可比"), int(SubpixelRefinementMethod::CentralDifference));
+    subpixelMethodCombo_->addItem(QStringLiteral("折射三阶段"), int(SubpixelRefinementMethod::SymmetricRefractedLM));
+    subpixelMethodCombo_->setCurrentIndex(subpixelMethodCombo_->findData(int(ThreeFrequencyFourStepOptions{}.subpixelMethod)));
+    matchingForm->addRow(QStringLiteral("三角化方式"), subpixelMethodCombo_);
     auto* radiusRow = new QWidget(matchingParameters);
     auto* radiusLayout = new QHBoxLayout(radiusRow);
     radiusLayout->setContentsMargins(0, 0, 0, 0);
@@ -466,6 +469,8 @@ QWidget* DeveloperTestPage::createParameterPanel(QWidget* parent)
     epipolarRadiusSpinBox_->setSuffix(QStringLiteral(" px"));
     matchingForm->addRow(QStringLiteral("极线搜索半径"), epipolarRadiusSpinBox_);
     matchingLayout->addLayout(matchingForm);
+    refractiveOptimizationEditor_ = new RefractiveOptimizationEditor(matchingParameters);
+    matchingLayout->addWidget(refractiveOptimizationEditor_);
     matchingLayout->addStretch();
     parameterStack_->addWidget(matchingParameters);
     auto* enhancementBox = new QGroupBox(QStringLiteral("图像增强"), parameterStack_);
@@ -788,6 +793,7 @@ void DeveloperTestPage::connectUi()
         clearPhaseMaps(QStringLiteral("重建或评价参数已改变，请重新计算点云残差。"), true);
     };
     connect(calibrationEdit_, &QLineEdit::textChanged, this, invalidatePointResidual);
+    refractiveOptimizationEditor_->onChanged = [this, invalidatePointResidual] { invalidatePointResidual(); };
     connect(subpixelMethodCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
         [this, invalidatePointResidual](int) { updateAvailableActions(); invalidatePointResidual(); });
     for (auto* spin : matchingRadiusSpinBoxes_)
@@ -987,7 +993,7 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
                     && phase_input::readCamera(rightPath, QStringLiteral("右相机 R"), &data.rightPhases, &data.rightImages,
                                                &rightNames, &data.rightCount, &data.ignoredRight, &error, &data.rightRegions)
                     && data.leftCount != data.rightCount) {
-                    error = QStringLiteral("左右TIFF必须都有3张或都有6张，避免方向对应错误。");
+                    error = QStringLiteral("左右TIFF必须都有6张，按先Y后X排列。");
                 }
             } else if (readCameraImages(leftPath, QStringLiteral("左相机 L"), &data.leftImages, &leftNames, &data.leftCount, &error)) {
                 readCameraImages(rightPath, QStringLiteral("右相机 R"), &data.rightImages, &rightNames, &data.rightCount, &error);
@@ -1008,7 +1014,20 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
             rightImages_ = std::move(data.rightImages);
             loadedImageCount_ = std::min(data.leftCount, data.rightCount);
             imagesLoaded_ = true;
-            cameraRois_ = {};
+            cameraRois_ = phaseInputMode() ? std::array<QRect, 2>{}
+                : blade_dataset::imageRois(rootPath, leftImages_.front().size(), rightImages_.front().size());
+            const bool applyBladeRois = cameraRois_[0].isValid() && cameraRois_[1].isValid();
+            for (std::size_t direction = 0; direction < modulationRegionCheckBoxes_.size(); ++direction) {
+                auto* checkbox = modulationRegionCheckBoxes_[direction];
+                const QSignalBlocker blocker(checkbox);
+                if (applyBladeRois) {
+                    if (!bladeRoiProfileActive_) priorAutomaticRoi_[direction] = checkbox->isChecked();
+                    checkbox->setChecked(false);
+                } else if (bladeRoiProfileActive_) {
+                    checkbox->setChecked(priorAutomaticRoi_[direction]);
+                }
+            }
+            bladeRoiProfileActive_ = applyBladeRois;
             selectRoiButton_->setChecked(false);
             dataDirectoryEdit_->setText(
                 QDir::toNativeSeparators(QDir(rootPath).absolutePath()));
@@ -1019,7 +1038,8 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
                     .arg(leftImages_.front().height())
                     .arg(requiredImageCount()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
             displayMaps_.clear();
-            clearPhaseMaps(QStringLiteral("图像数据已加载，可框选ROI，再计算对应图像。"));
+            clearPhaseMaps(applyBladeRois ? QStringLiteral("已加载本站叶片的固定 ROI，可直接计算。")
+                                         : QStringLiteral("图像数据已加载，可框选ROI，再计算对应图像。"));
             if (data.ignoredLeft || data.ignoredRight) setStatus(QStringLiteral("已忽略多余TIFF：L %1张，R %2张。").arg(data.ignoredLeft).arg(data.ignoredRight));
             updateModeUi();
             showSourceImage();
@@ -1245,11 +1265,13 @@ void DeveloperTestPage::runAutomaticTuning()
     const bool dual = dualPhaseMode();
     options.matchingMode = dual ? ThreeFrequencyFourStepMatchingMode::DualPhase : ThreeFrequencyFourStepMatchingMode::PhaseAndEpipolar;
     options.subpixelMethod = static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt());
+    options.refractiveOptimization = refractiveOptimizationEditor_->options();
     options.epipolarSearchRadiusPixels = epipolarRadiusSpinBox_->value();
     QJsonObject context{{QStringLiteral("data_directory"), QFileInfo(dataDirectoryEdit_->text()).absoluteFilePath()},
         {QStringLiteral("calibration"), QFileInfo(calibration).absoluteFilePath()},
         {QStringLiteral("matching_mode"), dual ? QStringLiteral("dual_phase") : QStringLiteral("phase_epipolar")},
         {QStringLiteral("subpixel_method"), int(options.subpixelMethod)},
+        {QStringLiteral("refractive_optimization"), refractiveOptimizationEditor_->description()},
         {QStringLiteral("epipolar_radius"), options.epipolarSearchRadiusPixels},
         {QStringLiteral("created"), QDateTime::currentDateTime().toString(Qt::ISODate)},
         {QStringLiteral("baseline"), hasPhaseEnhancement(config.baselineEnhancement)
@@ -1400,6 +1422,7 @@ void DeveloperTestPage::computePointResidual()
     options.phaseEnhancement = phaseEnhancementEditor_->options();
     options.retainMatchDiagnostics = false;
     options.subpixelMethod = static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt());
+    options.refractiveOptimization = refractiveOptimizationEditor_->options();
     options.epipolarSearchRadiusPixels = epipolarRadiusSpinBox_->value();
     for (int direction = 0; direction < (dual ? 2 : 1); ++direction) {
         auto& d = options.directions[direction];
@@ -1462,6 +1485,7 @@ void DeveloperTestPage::computePointResidual()
                 .arg(qulonglong(counts[0])).arg(qulonglong(counts[1])).arg(qulonglong(counts[2]))
                 .arg(result.median, 0, 'g', 6).arg(result.percentile95, 0, 'g', 6)
                 .arg(result.rms, 0, 'g', 6).arg(result.maximum, 0, 'g', 6);
+            if (static_cast<int>(options.subpixelMethod) >= 4) work.statistics += QStringLiteral("\n") + refractiveDiagnosticDescription(result.reconstruction.refractiveDiagnostics);
             std::vector<float> states(result.fitStatus.begin(), result.fitStatus.end());
             work.statusMap = makeDisplayMap(QStringLiteral("左相机 · 点云二次拟合状态"),
                 QStringLiteral("left_point_cloud_quadratic_status"), DisplayMapKind::PointCloudFitStatus,
@@ -1791,7 +1815,7 @@ void DeveloperTestPage::updateModeUi()
         : QStringLiteral("输入12张竖条纹 / X"));
     if (phaseInputMode()) {
         phaseModeButton_->setText(dual ? QStringLiteral("输出方式：6张TIFF / X + Y相位") : QStringLiteral("输出方式：3张TIFF / X相位"));
-        phaseModeButton_->setToolTip(QStringLiteral("3张为X；6张先Y后X，单方向使用其中X组。"));
+        phaseModeButton_->setToolTip(QStringLiteral("每侧需6张TIFF，先Y后X，各方向按T1/T2/T3排序。"));
     }
     phaseStepCombo_->setVisible(!phaseInputMode());
     showSourceButton_->setText(phaseInputMode() ? QStringLiteral("显示输入相位") : QStringLiteral("显示原图"));
@@ -1826,6 +1850,7 @@ void DeveloperTestPage::updateModeUi()
 
 void DeveloperTestPage::updateAvailableActions()
 {
+    refractiveOptimizationEditor_->setMethod(static_cast<SubpixelRefinementMethod>(subpixelMethodCombo_->currentData().toInt()));
     imageList_->setEnabled(imagesLoaded_ && !computationRunning_);
     inputModeButton_->setEnabled(!computationRunning_);
     phaseEnhancementEditor_->setBusy(computationRunning_);
@@ -1846,13 +1871,13 @@ void DeveloperTestPage::updateAvailableActions()
                                          : QStringLiteral("一键调参并导出排名 CSV"));
     automaticTuningButton_->setToolTip(QStringLiteral("需要标定和左右相机手动ROI。搜索配置位于 phaseautotuning.h 头部；固定全局估噪、5层、首层权重1，7/11/15窗口等权评分。只导出参数、排名与评价统计，不保存点云。"));
     matchingRadiusSpinBoxes_[1]->setEnabled(!computationRunning_ && dualPhaseMode());
-    epipolarRadiusSpinBox_->setEnabled(!computationRunning_);
+    epipolarRadiusSpinBox_->setEnabled(false);
     pointHuberFactorSpinBox_->setEnabled(!computationRunning_ && pointRobustCheckBox_->isChecked());
     selectDataDirectoryButton_->setEnabled(!computationRunning_);
     calibrationEdit_->setEnabled(!computationRunning_);
     calibrationBrowseButton_->setEnabled(!computationRunning_);
     parameterStack_->setEnabled(!computationRunning_);
-    phaseModeButton_->setEnabled(!computationRunning_);
+    phaseModeButton_->setEnabled(false);
     cameraSideCombo_->setEnabled(imagesLoaded_ && !computationRunning_);
     directionCombo_->setEnabled(
         imagesLoaded_ && dualPhaseMode() && !computationRunning_);
@@ -2406,7 +2431,7 @@ bool DeveloperTestPage::saveMapFiles(const DisplayMap& map,
 
 bool DeveloperTestPage::dualPhaseMode() const
 {
-    return phaseModeButton_ != nullptr && phaseModeButton_->isChecked();
+    return true;
 }
 
 bool DeveloperTestPage::phaseInputMode() const { return inputModeButton_ && inputModeButton_->isChecked(); }

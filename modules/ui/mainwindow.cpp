@@ -2,6 +2,7 @@
 
 #include "developertestpage.h"
 #include "offlinepage.h"
+#include "pointcloudstitchpage.h"
 
 #include <QApplication>
 #include <QFrame>
@@ -45,6 +46,7 @@ void MainWindow::buildUi()
     pages_ = new QStackedWidget(root);
     pages_->addWidget(new OfflinePage(pages_));
     pages_->addWidget(new DeveloperTestPage(pages_));
+    pages_->addWidget(new PointCloudStitchPage(pages_));
     rootLayout->addWidget(pages_, 1);
 
     root->setStyleSheet(QStringLiteral("#windowRoot { background: #f8fafc; }"));
@@ -83,8 +85,10 @@ QWidget* MainWindow::createNavigationPanel()
     layout->addSpacing(28);
 
     offlineButton_ = createNavigationButton(QStringLiteral("离线测量"));
+    pointCloudStitchButton_ = createNavigationButton(tr("点云拼接"));
     developerTestButton_ = createNavigationButton(QStringLiteral("开发者测试"));
     layout->addWidget(offlineButton_);
+    layout->addWidget(pointCloudStitchButton_);
     layout->addWidget(developerTestButton_);
     layout->addStretch();
 
@@ -98,6 +102,8 @@ QWidget* MainWindow::createNavigationPanel()
             this, [this]() { switchPage(0); });
     connect(developerTestButton_, &QPushButton::clicked,
             this, [this]() { switchPage(1); });
+    connect(pointCloudStitchButton_, &QPushButton::clicked,
+            this, [this]() { switchPage(2); });
 
     panel->setStyleSheet(QStringLiteral(
         "#navigationPanel { background: #1f2933; }"
@@ -149,6 +155,11 @@ void MainWindow::switchPage(int index)
     pages_->setCurrentIndex(index);
     offlineButton_->setChecked(index == 0);
     developerTestButton_->setChecked(index == 1);
+    pointCloudStitchButton_->setChecked(index == 2);
+    if (index == 2) {
+        statusBar()->showMessage(tr("点云拼接 · 基线定位 · 标定粗拼 · ICP 精拼 · 覆盖区重采样"));
+        return;
+    }
     statusBar()->showMessage(index == 0
         ? QStringLiteral("离线测量：ROI · 调制度区域选择 · 相位解算 · 坐标矫正 · 像素匹配 · 点云重建")
         : QStringLiteral("开发者测试：原图 ROI · 绝对/包裹相位 · A/C/S/B · 残差与归一化残差"));

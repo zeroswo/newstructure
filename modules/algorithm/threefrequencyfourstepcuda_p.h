@@ -65,13 +65,13 @@ struct ImageRegion
 
 struct MatchParameters
 {
-    bool useDualPhase = false;
+    bool useDualPhase = true;
     bool useWrappedPhases = false;
     /**
      * 折射模式：哈希网格第二轴改用投影 Y，匹配只比较两个投影坐标；随后用折射
      * 光线求交三角化。要求 useDualPhase。
      */
-    bool useGlassRefraction = false;
+    bool useGlassRefraction = true;
     std::array<std::array<int, 3>, 2> fringePeriods{{
         {{24, 26, 28}}, {{24, 26, 28}}
     }};
@@ -80,14 +80,18 @@ struct MatchParameters
     std::array<double, 2> maximumHeterodyneResidualRadians{{0.2, 0.2}};
     std::array<bool, 2> rejectInconsistentMiddleFrequencyOrder{{true, true}};
     std::array<bool, 2> enableHeterodyneResidualRejection{{true, true}};
+    // Threshold on C² + S² for raw four-step input. Zero disables pixel filtering.
+    std::array<float, 2> minimumSquaredModulationAmplitude{};
     double epipolarBinSize = 1.0;
     double epipolarSearchRadiusPixels = 1.0;
     std::array<FringeOrientation, 2> fringeOrientations{{FringeOrientation::Vertical,
                                                        FringeOrientation::Horizontal}};
     PhaseEnhancementOptions phaseEnhancement;
     SubpixelRefinementMethod subpixelMethod = SubpixelRefinementMethod::CentralDifference;
+    RefractiveOptimizationOptions refractiveOptimization;
     bool retainMatchDiagnostics = true; // Download per-pixel indices and costs on request.
     bool retainOrganizedPointMap = false;
+    bool collectTimings = false;
 };
 
 struct Point3D
@@ -104,6 +108,12 @@ struct Output
     std::size_t pointCloudCount = 0;
     std::size_t coarseMatchedCount = 0;
     std::size_t subpixelRefinedCount = 0;
+    std::array<std::uint32_t, kRefractiveDiagnosticCount> refractiveDiagnostics{};
+    float uploadMs = 0.0F;
+    float phaseAndHeterodyneMs = 0.0F;
+    float matchingMs = 0.0F;
+    float subpixelMs = 0.0F;
+    float triangulationMs = 0.0F;
 };
 
 struct RadiusOutlierParameters

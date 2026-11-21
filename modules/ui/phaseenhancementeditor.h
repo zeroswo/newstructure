@@ -1,7 +1,7 @@
 #ifndef PHASEENHANCEMENTEDITOR_H
 #define PHASEENHANCEMENTEDITOR_H
 
-#include "phaseenhancement.h"
+#include "threefrequencyfourstepreconstructor.h"
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -34,6 +34,7 @@ public:
     explicit PhaseEnhancementEditor(QWidget* parent = nullptr, Mode mode = Mode::Research)
         : QWidget(parent), research_(mode == Mode::Research)
     {
+        const auto defaults = research_ ? PhaseEnhancementOptions{} : ThreeFrequencyFourStepOptions{}.phaseEnhancement;
         auto* outer = new QVBoxLayout(this);
         auto* swtParameters = new QWidget(this);
         if (research_) {
@@ -58,6 +59,7 @@ public:
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
         swtEnabled_ = new QCheckBox(research_ ? QStringLiteral("小波滤波") : QStringLiteral("启用 SWT 平稳小波"), this);
         swtEnabled_->setObjectName(QStringLiteral("phaseSwtEnabled"));
+        swtEnabled_->setChecked(defaults.enableSwt);
         swtEnabled_->setToolTip(QStringLiteral("直接处理原始C/S分量。可选择原生幅度或逐像素归一化；归一化模式滤后乘回输入幅度，最后统一合成相位"));
 
         method_ = new QComboBox(this); method_->setObjectName("phaseWaveletMethod");
@@ -83,6 +85,7 @@ public:
         source_->setObjectName(QStringLiteral("phaseSwtInputSource"));
         source_->addItem(QStringLiteral("原生 C/S（保留幅度）"), static_cast<int>(SwtInputSource::RawComponents));
         source_->addItem(QStringLiteral("归一化 C/S（滤后还原幅度）"), static_cast<int>(SwtInputSource::NormalizedComponents));
+        source_->setCurrentIndex(source_->findData(static_cast<int>(defaults.swtInputSource)));
         source_->setToolTip(QStringLiteral("原生指进入SWT时带幅度的C/S。归一化时保存r=hypot(C,S)，以(C/r,S/r)滤波，结果直接乘回原r，不再次单位化。开发者C/S显示还原结果"));
         form->addRow(QStringLiteral("SWT 输入来源"), source_);
         wavelet_ = new QComboBox(this);
@@ -90,22 +93,22 @@ public:
         for (const auto wavelet : {SwtWavelet::Db2, SwtWavelet::Db4, SwtWavelet::Db6, SwtWavelet::Db8,
                                   SwtWavelet::Sym2, SwtWavelet::Sym4, SwtWavelet::Sym6, SwtWavelet::Sym8})
             wavelet_->addItem(QString::fromLatin1(swtWaveletName(wavelet)), static_cast<int>(wavelet));
-        wavelet_->setCurrentIndex(wavelet_->findData(static_cast<int>(SwtWavelet::Sym4)));
+        wavelet_->setCurrentIndex(wavelet_->findData(static_cast<int>(defaults.swtWavelet)));
         wavelet_->setToolTip(QStringLiteral("正交db/sym滤波组，滤波器长度为4/8/12/16；镜像边界支撑随小波基和分解层数调整"));
         form->addRow(QStringLiteral("SWT 小波基"), wavelet_);
         levels_ = new QSpinBox(this);
         levels_->setObjectName(QStringLiteral("phaseSwtLevels"));
         levels_->setRange(1, kMaximumSwtLevels);
-        levels_->setValue(3);
+        levels_->setValue(defaults.swtLevels);
         form->addRow(QStringLiteral("SWT 分解层数"), levels_);
-        strength_ = makeDouble("phaseSwtStrength", 0.0, kMaximumSwtThresholdMultiplier, 1.5);
+        strength_ = makeDouble("phaseSwtStrength", 0.0, kMaximumSwtThresholdMultiplier, defaults.swtStrength);
         strength_->setToolTip(QStringLiteral("逐频模式阈值 = α × 层权重 × MAD噪声；三频联合模式在噪声标准化后以 α × 层权重 × √3 收缩六通道系数。0为不收缩，切换模式后可重新调整强度"));
         form->addRow(QStringLiteral("SWT 去噪强度 α"), strength_);
-        const PhaseEnhancementOptions defaults;
         noiseEstimation_ = new QComboBox(this);
         noiseEstimation_->setObjectName(QStringLiteral("phaseSwtNoiseEstimation"));
         noiseEstimation_->addItem(QStringLiteral("全局估计"), static_cast<int>(SwtNoiseEstimation::Global));
         noiseEstimation_->addItem(QStringLiteral("滑窗估计"), static_cast<int>(SwtNoiseEstimation::SlidingWindow));
+        noiseEstimation_->setCurrentIndex(noiseEstimation_->findData(static_cast<int>(defaults.swtNoiseEstimation)));
         noiseEstimation_->setToolTip(QStringLiteral("全局：每层估计一个噪声水平；滑窗：每层在HH细节图中逐点估计局部噪声，共同控制三个方向的收缩"));
         form->addRow(QStringLiteral("SWT 噪声估计方式"), noiseEstimation_);
         noiseWindow_ = new QSpinBox(this);
@@ -249,6 +252,26 @@ public:
         return value;
     }
     void onChanged(std::function<void()> callback) { callback_ = std::move(callback); }
+    void setSwtOptions(const PhaseEnhancementOptions& value)
+    {
+        method_->setCurrentIndex(method_->findData(int(WaveletMethod::Swt)));
+        swtJoint_->setChecked(value.swtJointFrequencies);
+        const int source = source_->findData(int(value.swtInputSource));
+        if (wrappedPhaseInput_) {
+            intensitySources_[0] = source;
+        } else {
+            source_->setCurrentIndex(source);
+        }
+        levels_->setValue(value.swtLevels);
+        wavelet_->setCurrentIndex(wavelet_->findData(int(value.swtWavelet)));
+        strength_->setValue(value.swtStrength);
+        noiseEstimation_->setCurrentIndex(noiseEstimation_->findData(int(value.swtNoiseEstimation)));
+        noiseWindow_->setValue(value.swtNoiseWindowSize);
+        for (int j = 0; j < kMaximumSwtLevels; ++j) {
+            weights_[j]->setValue(value.swtLayerWeights[j]);
+        }
+        swtEnabled_->setChecked(value.enableSwt);
+    }
     void setBusy(bool busy) { busy_ = busy; updateControls(); }
     void setWrappedPhaseInput(bool enabled)
     {
