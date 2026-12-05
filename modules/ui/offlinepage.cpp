@@ -1,6 +1,6 @@
 #include "offlinepage.h"
 
-#include "bladedatasetroi.h"
+#include "calibrationroi.h"
 #include "measurementimageio.h"
 #include "measurementcloudio.h"
 #include "phaseinputio.h"
@@ -197,6 +197,7 @@ QWidget* OfflinePage::createPathPanel(QWidget* parent)
 QWidget* OfflinePage::createParameterPanel(QWidget* parent)
 {
     auto* parameterSection = new QGroupBox(QStringLiteral("参数设置"), parent);
+    parameterSection->setObjectName(QStringLiteral("parameterColumn"));
     auto* parameterSectionLayout = new QVBoxLayout(parameterSection);
     parameterSectionLayout->setContentsMargins(12, 18, 12, 12);
     parameterSectionLayout->setSpacing(8);
@@ -558,10 +559,14 @@ QWidget* OfflinePage::createExecutionPanel(QWidget* parent)
     exportPcdButton_ = new QPushButton(QStringLiteral("导出 PCD 点云文件"), reconstructionBox);
     exportPcdButton_->setObjectName(QStringLiteral("actionButton"));
     exportPcdButton_->setToolTip(QStringLiteral("重建成功后将完整有效 XYZ 点云保存为二进制 PCD"));
-    reconstructionLayout->addWidget(reconstructButton_);
-    reconstructionLayout->addWidget(filterPointCloudButton_);
-    reconstructionLayout->addWidget(displayCloudButton_);
-    reconstructionLayout->addWidget(exportPcdButton_);
+    auto* actions = new QGridLayout;
+    actions->setColumnStretch(0, 1);
+    actions->setColumnStretch(1, 1);
+    actions->addWidget(reconstructButton_, 0, 0);
+    actions->addWidget(filterPointCloudButton_, 0, 1);
+    actions->addWidget(displayCloudButton_, 1, 0);
+    actions->addWidget(exportPcdButton_, 1, 1);
+    reconstructionLayout->addLayout(actions);
 
     auto* hint = new QLabel(
         QStringLiteral("重建前必须点击建立坐标 LUT。参数模式下拉框用于切换重建、ROI选择、图像增强与ROR设置；执行按钮保持独立。重建点云常驻GPU，可先过滤再显示，也可直接显示原始点云。首次显示或导出时才下载当前XYZ。"),
@@ -636,6 +641,12 @@ void OfflinePage::connectUi()
             this, &OfflinePage::selectDataDirectory);
     connect(selectCalibrationButton_, &QPushButton::clicked,
             this, &OfflinePage::selectCalibrationFile);
+    connect(calibrationFileEdit_, &QLineEdit::textChanged, this, [this] {
+        refreshCalibrationRois();
+        invalidateCoordinateLut();
+        invalidatePointCloud(QStringLiteral("标定参数已改变，请重新执行重建"));
+        updateImagePreview();
+    });
     connect(buildCoordinateLutButton_, &QPushButton::clicked,
             this, &OfflinePage::buildCoordinateLut);
     connect(matchingModeButton_, &QPushButton::toggled,
@@ -823,11 +834,33 @@ void OfflinePage::selectCalibrationFile()
     }
 
     calibrationFileEdit_->setText(QDir::toNativeSeparators(selectedPath));
-    invalidateCoordinateLut();
-    invalidatePointCloud(QStringLiteral("标定参数已改变，请重新执行重建"));
     appendLog(QStringLiteral("已选择标定参数文件：%1")
                   .arg(QDir::toNativeSeparators(selectedPath)));
-    updateAvailableActions();
+}
+
+bool OfflinePage::refreshCalibrationRois(bool resetRois)
+{
+    const auto rois = imagesLoaded_ && !phaseInputMode()
+        ? calibration_roi::imageRois(dataDirectoryEdit_->text(), calibrationFileEdit_->text(),
+                                    leftImages_.front().size(), rightImages_.front().size())
+        : std::array<QRect, 2>{};
+    if (resetRois) roiEdited_.fill(false);
+    if (!roiEdited_[0]) leftRoi_ = rois[0];
+    if (!roiEdited_[1]) rightRoi_ = rois[1];
+
+    const bool hasProfile = rois[0].isValid();
+    const bool hadProfile = calibrationRois_[0].isValid();
+    const QSignalBlocker autoRoiSignal(modulationRegionCheckBox_);
+    if (hasProfile && (resetRois || !hadProfile)) {
+        if (!hadProfile) priorAutomaticRoi_ = modulationRegionCheckBox_->isChecked();
+        modulationRegionCheckBox_->setChecked(false);
+        const QSignalBlocker manualRoiSignal(manualRoiCheckBox_);
+        manualRoiCheckBox_->setChecked(true);
+    } else if (hadProfile && !hasProfile) {
+        modulationRegionCheckBox_->setChecked(priorAutomaticRoi_);
+    }
+    calibrationRois_ = rois;
+    return hasProfile;
 }
 
 void OfflinePage::buildCoordinateLut()
@@ -839,6 +872,8 @@ void OfflinePage::buildCoordinateLut()
         return;
     }
 
+    refreshCalibrationRois();
+    updateImagePreview();
     const QSize leftSize = leftImages_.front().size(), rightSize = rightImages_.front().size();
     const QSize imageSize = leftSize.expandedTo(rightSize);
     const QByteArray calibrationPath = QFile::encodeName(
@@ -933,9 +968,10 @@ void OfflinePage::loadReconstructionPreset(ThreeFrequencyFourStepPreset preset)
 {
     const auto options = threeFrequencyFourStepPreset(preset);
     const bool automaticRoi = options.directions[0].enableModulationRegionSelection;
-    if (bladeRoiProfileActive_) priorAutomaticRoi_ = automaticRoi;
+    const bool hasCalibrationRois = calibrationRois_[0].isValid();
+    if (hasCalibrationRois) priorAutomaticRoi_ = automaticRoi;
     manualRoiCheckBox_->setChecked(true);
-    modulationRegionCheckBox_->setChecked(automaticRoi && !bladeRoiProfileActive_);
+    modulationRegionCheckBox_->setChecked(automaticRoi && !hasCalibrationRois);
     phaseEnhancementEditor_->setSwtOptions(options.phaseEnhancement);
     pixelModulationCheckBox_->setChecked(options.enablePixelModulationFilter && !phaseInputMode());
     for (int direction = 0; direction < 2; ++direction) {
@@ -1415,30 +1451,16 @@ bool OfflinePage::loadDataDirectory(const QString& rootPath)
             leftImageFileNames_ = std::move(data.leftFileNames);
             rightImageFileNames_ = std::move(data.rightFileNames);
             loadedImageCount_ = std::min(data.loadedLeftImageCount, data.loadedRightImageCount);
-            const auto defaultRois = phaseInputMode() ? std::array<QRect, 2>{}
-                : blade_dataset::imageRois(rootPath, leftImages_.front().size(), rightImages_.front().size());
-            leftRoi_ = defaultRois[0];
-            rightRoi_ = defaultRois[1];
-            const bool applyBladeRois = leftRoi_.isValid() && rightRoi_.isValid();
-            const QSignalBlocker autoRoiSignal(modulationRegionCheckBox_);
-            if (applyBladeRois) {
-                if (!bladeRoiProfileActive_) priorAutomaticRoi_ = modulationRegionCheckBox_->isChecked();
-                modulationRegionCheckBox_->setChecked(false);
-                const QSignalBlocker manualRoiSignal(manualRoiCheckBox_);
-                manualRoiCheckBox_->setChecked(true);
-            } else if (bladeRoiProfileActive_) {
-                modulationRegionCheckBox_->setChecked(priorAutomaticRoi_);
-            }
-            bladeRoiProfileActive_ = applyBladeRois;
+            imagesLoaded_ = true;
+            dataDirectoryEdit_->setText(QDir::toNativeSeparators(QDir(rootPath).absolutePath()));
+            const bool hasCalibrationRois = refreshCalibrationRois(true);
             selectRoiButton_->setChecked(false);
             imageView_->clearSelectedImageRoi();
-            imagesLoaded_ = true;
             invalidateCoordinateLut();
             rawPointCount_ = currentPointCount_ = 0;
             pointCloudForExport_.reset();
             pointCloudViewer_->clearPointCloud(
                 QStringLiteral("图像数据已改变，请执行重建"));
-            dataDirectoryEdit_->setText(QDir::toNativeSeparators(QDir(rootPath).absolutePath()));
             populateImageList();
             updateAvailableActions();
             setPreviewIndex(0);
@@ -1460,7 +1482,7 @@ bool OfflinePage::loadDataDirectory(const QString& rootPath)
                                          .arg(data.ignoredRightImageCount);
             }
             appendLog(completionMessage);
-            if (applyBladeRois) appendLog(QStringLiteral("已加载本站叶片的固定 ROI。"));
+            if (hasCalibrationRois) appendLog(QStringLiteral("已加载标定文件中的左右相机 ROI。"));
         });
     return true;
 }
@@ -1684,6 +1706,7 @@ void OfflinePage::handleRoiSelected(const QRect& roi)
     }
 
     const bool leftSide = cameraSideCombo_->currentIndex() == 0;
+    roiEdited_[leftSide ? 0 : 1] = true;
     if (leftSide) {
         leftRoi_ = roi;
     } else {
@@ -1709,6 +1732,7 @@ void OfflinePage::clearCurrentRoi()
         return;
     }
     roi = QRect();
+    roiEdited_[leftSide ? 0 : 1] = true;
     selectRoiButton_->setChecked(false);
     imageView_->clearSelectedImageRoi();
     invalidatePointCloud(QStringLiteral("ROI 已清除，请重新执行重建"));
@@ -1797,6 +1821,7 @@ void OfflinePage::updateAvailableActions()
         && QFileInfo(calibrationFileEdit_->text()).isFile();
     selectDataDirectoryButton_->setEnabled(!reconstructionRunning_);
     selectCalibrationButton_->setEnabled(!reconstructionRunning_);
+    calibrationFileEdit_->setEnabled(!reconstructionRunning_);
     buildCoordinateLutButton_->setEnabled(imagesLoaded_ && calibrationReady
                                           && !reconstructionRunning_);
     reconstructButton_->setEnabled(imagesLoaded_ && calibrationReady
@@ -1835,7 +1860,8 @@ void OfflinePage::switchInputMode()
     leftPhaseRegions_ = {}; rightPhaseRegions_ = {};
     leftPhases_ = {}; rightPhases_ = {}; leftImages_ = {}; rightImages_ = {};
     leftGrayscaleImages_ = {}; rightGrayscaleImages_ = {};
-    leftImageFileNames_ = {}; rightImageFileNames_ = {}; leftRoi_ = {}; rightRoi_ = {};
+    leftImageFileNames_ = {}; rightImageFileNames_ = {};
+    refreshCalibrationRois(true);
     if (phaseInputMode()) pixelModulationCheckBox_->setChecked(false);
     selectRoiButton_->setChecked(false); imageView_->clearSelectedImageRoi();
     invalidateCoordinateLut(); invalidatePointCloud(QStringLiteral("输入格式已切换，请重新读取图像并建立坐标LUT。"));

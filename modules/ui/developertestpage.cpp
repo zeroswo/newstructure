@@ -1,5 +1,5 @@
 #include "developertestpage.h"
-#include "bladedatasetroi.h"
+#include "calibrationroi.h"
 #include "phaseinputio.h"
 #include "phaseenhancementeditor.h"
 #include "refractiveoptimizationeditor.h"
@@ -792,7 +792,16 @@ void DeveloperTestPage::connectUi()
     const auto invalidatePointResidual = [this]() {
         clearPhaseMaps(QStringLiteral("重建或评价参数已改变，请重新计算点云残差。"), true);
     };
-    connect(calibrationEdit_, &QLineEdit::textChanged, this, invalidatePointResidual);
+    connect(calibrationEdit_, &QLineEdit::textChanged, this, [this, invalidatePointResidual] {
+        const auto previousRois = cameraRois_;
+        const auto previousProfile = calibrationRois_;
+        refreshCalibrationRois();
+        if (previousRois != cameraRois_ || previousProfile[0].isValid() != calibrationRois_[0].isValid()) {
+            clearPhaseMaps(QStringLiteral("标定 ROI 已改变，请重新计算。"));
+        } else {
+            invalidatePointResidual();
+        }
+    });
     refractiveOptimizationEditor_->onChanged = [this, invalidatePointResidual] { invalidatePointResidual(); };
     connect(subpixelMethodCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
         [this, invalidatePointResidual](int) { updateAvailableActions(); invalidatePointResidual(); });
@@ -1014,23 +1023,10 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
             rightImages_ = std::move(data.rightImages);
             loadedImageCount_ = std::min(data.leftCount, data.rightCount);
             imagesLoaded_ = true;
-            cameraRois_ = phaseInputMode() ? std::array<QRect, 2>{}
-                : blade_dataset::imageRois(rootPath, leftImages_.front().size(), rightImages_.front().size());
-            const bool applyBladeRois = cameraRois_[0].isValid() && cameraRois_[1].isValid();
-            for (std::size_t direction = 0; direction < modulationRegionCheckBoxes_.size(); ++direction) {
-                auto* checkbox = modulationRegionCheckBoxes_[direction];
-                const QSignalBlocker blocker(checkbox);
-                if (applyBladeRois) {
-                    if (!bladeRoiProfileActive_) priorAutomaticRoi_[direction] = checkbox->isChecked();
-                    checkbox->setChecked(false);
-                } else if (bladeRoiProfileActive_) {
-                    checkbox->setChecked(priorAutomaticRoi_[direction]);
-                }
-            }
-            bladeRoiProfileActive_ = applyBladeRois;
             selectRoiButton_->setChecked(false);
             dataDirectoryEdit_->setText(
                 QDir::toNativeSeparators(QDir(rootPath).absolutePath()));
+            const bool hasCalibrationRois = refreshCalibrationRois(true);
             dataStatusLabel_->setText(
                 QStringLiteral("每侧共同可用 %1 张，L %2×%3；当前模式需要每侧 %4 张，R %5×%6。")
                     .arg(loadedImageCount_)
@@ -1038,7 +1034,7 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
                     .arg(leftImages_.front().height())
                     .arg(requiredImageCount()).arg(rightImages_.front().width()).arg(rightImages_.front().height()));
             displayMaps_.clear();
-            clearPhaseMaps(applyBladeRois ? QStringLiteral("已加载本站叶片的固定 ROI，可直接计算。")
+            clearPhaseMaps(hasCalibrationRois ? QStringLiteral("已加载标定文件中的左右相机 ROI，可直接计算。")
                                          : QStringLiteral("图像数据已加载，可框选ROI，再计算对应图像。"));
             if (data.ignoredLeft || data.ignoredRight) setStatus(QStringLiteral("已忽略多余TIFF：L %1张，R %2张。").arg(data.ignoredLeft).arg(data.ignoredRight));
             updateModeUi();
@@ -1046,6 +1042,32 @@ bool DeveloperTestPage::loadDataDirectory(const QString& rootPath)
             updateAvailableActions();
         });
     return true;
+}
+
+bool DeveloperTestPage::refreshCalibrationRois(bool resetRois)
+{
+    const auto rois = imagesLoaded_ && !phaseInputMode()
+        ? calibration_roi::imageRois(dataDirectoryEdit_->text(), calibrationEdit_->text(),
+                                    leftImages_.front().size(), rightImages_.front().size())
+        : std::array<QRect, 2>{};
+    const bool hasProfile = rois[0].isValid();
+    const bool hadProfile = calibrationRois_[0].isValid();
+    if (resetRois) roiEdited_.fill(false);
+    for (std::size_t side = 0; side < cameraRois_.size(); ++side) {
+        if (!roiEdited_[side]) cameraRois_[side] = rois[side];
+    }
+    for (std::size_t direction = 0; direction < modulationRegionCheckBoxes_.size(); ++direction) {
+        auto* checkbox = modulationRegionCheckBoxes_[direction];
+        const QSignalBlocker blocker(checkbox);
+        if (hasProfile && (resetRois || !hadProfile)) {
+            if (!hadProfile) priorAutomaticRoi_[direction] = checkbox->isChecked();
+            checkbox->setChecked(false);
+        } else if (hadProfile && !hasProfile) {
+            checkbox->setChecked(priorAutomaticRoi_[direction]);
+        }
+    }
+    calibrationRois_ = rois;
+    return hasProfile;
 }
 
 struct DeveloperTestPage::RegionInput
@@ -2235,6 +2257,7 @@ void DeveloperTestPage::handleRoiSelected(const QRect& roi)
         return;
     }
     cameraRois_[side] = clipped;
+    roiEdited_[side] = true;
     selectRoiButton_->setChecked(false);
     clearPhaseMaps();
     showSourceImage();
@@ -2254,6 +2277,7 @@ void DeveloperTestPage::clearCurrentRoi()
     }
 
     cameraRois_[cameraSide] = QRect();
+    roiEdited_[cameraSide] = true;
     selectRoiButton_->setChecked(false);
     clearPhaseMaps();
     showSourceImage();
@@ -2441,7 +2465,8 @@ void DeveloperTestPage::switchInputMode()
     inputModeButton_->setText(phaseInputMode() ? QStringLiteral("输入：TIFF 包裹相位") : QStringLiteral("输入：BMP 原始条纹"));
     imagesLoaded_ = false; loadedImageCount_ = 0; sourcePreviewActive_ = true;
     leftPhaseRegions_ = {}; rightPhaseRegions_ = {};
-    leftPhases_ = {}; rightPhases_ = {}; leftImages_ = {}; rightImages_ = {}; cameraRois_ = {};
+    leftPhases_ = {}; rightPhases_ = {}; leftImages_ = {}; rightImages_ = {};
+    refreshCalibrationRois(true);
     selectRoiButton_->setChecked(false); imageView_->clearSelectedImageRoi();
     displayMaps_.clear(); clearPhaseMaps(QStringLiteral("输入格式已切换，请重新选择图像目录。"));
     dataStatusLabel_->setText(QStringLiteral("未读取图像"));

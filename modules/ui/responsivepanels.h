@@ -3,6 +3,7 @@
 
 #include <QBoxLayout>
 #include <QEvent>
+#include <QFormLayout>
 #include <QScrollArea>
 #include <QTimer>
 #include <QWidget>
@@ -28,6 +29,9 @@ public:
     {
         controls_ = controls;
         preview_ = preview;
+        for (auto* form : controls_->findChildren<QFormLayout*>()) {
+            form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        }
         directionLayout_ = directionLayout;
         layout_->addWidget(controls_);
         layout_->addWidget(preview_);
@@ -61,7 +65,8 @@ private:
             directionLayout_->setDirection(width >= 1450
                 ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
         }
-        const int requiredWidth = std::max(1000,
+        // Keep the parameter form full-width on laptop-sized viewports.
+        const int requiredWidth = std::max(1600,
             controls_->minimumSizeHint().width()
                 + preview_->minimumSizeHint().width() + 48);
         const bool horizontal = width >= requiredWidth;
@@ -69,11 +74,6 @@ private:
             ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom;
         if (layout_->direction() != direction) {
             layout_->setDirection(direction);
-            layout_->removeWidget(controls_);
-            layout_->removeWidget(preview_);
-            // Keep parameters first and the data/preview/actions column second.
-            layout_->addWidget(controls_);
-            layout_->addWidget(preview_);
         }
         layout_->setStretch(0, horizontal ? 1 : 0);
         layout_->setStretch(1, horizontal ? 1 : 0);

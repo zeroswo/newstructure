@@ -119,6 +119,7 @@ void PointCloudStitchPage::buildUi()
     addPathRow(paths, tr("输出 PLY"), tr("请选择拼接点云的保存位置"), output_, chooseOutput);
 
     auto* parameters = new QGroupBox(tr("参数设置"), inputs_);
+    parameters->setObjectName(QStringLiteral("parameterColumn"));
     auto* form = new QFormLayout(parameters);
     form->setContentsMargins(16, 20, 16, 16);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);

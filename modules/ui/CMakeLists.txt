@@ -10,7 +10,7 @@ add_library(ui STATIC
     pointcloudstitchio.h
     pointcloudstitchio.cpp
     measurementimageio.h
-    bladedataset.qrc
+    calibrationroi.h
 )
 
 # MainWindow allocates these pages. Track their layouts even when an existing

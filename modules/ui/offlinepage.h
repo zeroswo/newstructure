@@ -61,6 +61,7 @@ private:
 
     void selectDataDirectory();
     void selectCalibrationFile();
+    bool refreshCalibrationRois(bool resetRois = false);
     void buildCoordinateLut();
     void runReconstruction();
     void filterPointCloud();
@@ -154,7 +155,8 @@ private:
     std::array<QString, 24> rightImageFileNames_;
     QRect leftRoi_;
     QRect rightRoi_;
-    bool bladeRoiProfileActive_ = false;
+    std::array<QRect, 2> calibrationRois_;
+    std::array<bool, 2> roiEdited_{};
     bool priorAutomaticRoi_ = true;
     std::shared_ptr<const std::vector<ThreeFrequencyFourStepPoint>> pointCloudForExport_;
     std::size_t rawPointCount_ = 0;

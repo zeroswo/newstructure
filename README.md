@@ -15,7 +15,7 @@ Qt Widgets + C++17 + CUDA 的离线重建与算法诊断项目。两台相机通
 
 - 双相位使用投影 X/Y 网格；测量页与开发者页可选择四种细化方法，并配置双向检查、LM和编码噪声权重。
 - 标定文件必须含透玻璃折射组，三角化使用折射光线求交。详见[透玻璃折射重建](docs/透玻璃折射重建.md)。
-- 优化模式默认启用 Sym4 SWT，分解 5 层，强度 2.5。
+- 离线测量的「优化」预设启用 Sym4 SWT，分解 5 层，强度 3.0，X/Y 投影坐标匹配半径均为 3.5 px。
 - 左右独立 ROI、坐标 LUT、GPU 三角化与 ROR。读图、解算、点云准备与 PCD 导出由后台执行。
 - 开发者页提供相位与C/S诊断、FFT、局部点云残差、SWT自动调参。
 - 点云拼接页按编号读取点云文件和位姿矩阵，支持可选 ICP 精拼和共同覆盖区重采样，输出一个 PLY。
@@ -25,6 +25,8 @@ Qt Widgets + C++17 + CUDA 的离线重建与算法诊断项目。两台相机通
 本分支验证产物位于 `build/vscode/Debug/app/structure_light.exe`。重新构建时按[工程说明](docs/工程说明.md#5-构建)配置 Qt、OpenCV、CUDA 和 PCL/VTK。
 
 数据根目录包含 `L/` 和 `R/`。当前基线使用 `../dataset/A/patterns_refraction-常温` 和 `../dataset/A/calibrate/glass_cal_JT.xml`，X/Y 周期均为 24/26/28。核对先 Y 后 X 的输入顺序，加载标定并建立 LUT，再以关闭 SWT 的结果作基线。
+
+标定 XML 的 `opencv_storage` 可包含 `ImageRois`，与 `Glass` 同级。叶片图像目录的 `patterns_refraction-常温` 对应 `ambient`，数字温度对应 `t250`、`t500` 等。每项用 `L`、`R` 保存两台相机的 `[x, y, 宽, 高]`，单位为原图像素。可选的 `station` 用于核对 `dataset` 下的站点。未选标定时，叶片数据会预读本站的 `calibrate/glass_cal_JT.xml` 来显示 ROI。选择标定后以该文件为准。缺少对应字段时，仍可手动框选或使用自动 ROI。
 
 离线回归工具为 `build/vscode/Debug/harness/offline_reconstruction_test.exe <dataDir> <calibration.xml> 1`。设置 `HARNESS_CHECK_REFRACTION_CONTRACT=1` 可额外验证关闭折射、单相位及一阶极线细化均被拒绝。
 
@@ -64,4 +66,4 @@ Qt Widgets + C++17 + CUDA 的离线重建与算法诊断项目。两台相机通
 
 `--overwrite` 允许原地更新批处理生成的 PCD 和运行记录。`--no-gates` 关闭自动 ROI、级次一致性检查、外差残差筛选、近似平行射线筛选及输出深度上限，使用双相位全局最近邻进行粗匹配。可以同时指定 `--roi-file`。有限相位插值和有效的折射几何是重建三维点的必要条件。
 
-离线测量的优化模式、开发者测试和常规批处理默认启用原生 C/S 的 Sym4 五层 SWT，强度 2.5，外差残差上限 0.25 rad。读取 `dataset/{A,B,C}/patterns_refraction-*` 的叶片 BMP 时，按温度和站点从 `testcodes/dataset_blade_roi.json` 读取左右相机各自的 ROI。界面可重新框选 ROI，批处理可通过 `--roi-file` 或 `--full-frame` 指定计算区域。各站结果保存在各自的物理左相机坐标系。
+离线测量载入「优化」预设后，原生 C/S 的 Sym4 五层 SWT 强度为 3.0。开发者测试和批处理的初始强度为 2.5。外差残差上限为 0.25 rad。各站批处理结果保存在各自的物理左相机坐标系。

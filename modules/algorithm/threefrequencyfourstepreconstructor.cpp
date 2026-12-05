@@ -804,6 +804,8 @@ ThreeFrequencyFourStepOptions threeFrequencyFourStepPreset(ThreeFrequencyFourSte
         for (auto& direction : options.directions) {
             direction.enableModulationRegionSelection = false;
         }
+    } else if (preset == ThreeFrequencyFourStepPreset::Optimized) {
+        options.phaseEnhancement.swtStrength = 3.0;
     }
     return options;
 }

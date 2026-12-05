@@ -24,8 +24,6 @@ MainWindow::MainWindow(QWidget* parent)
 void MainWindow::buildUi()
 {
     setWindowTitle(QStringLiteral("双目三频四步结构光测量与开发测试系统"));
-    setMinimumSize(720, 480);
-
     const QScreen* screen = this->screen();
     const QRect available = screen
         ? screen->availableGeometry()
@@ -54,6 +52,9 @@ void MainWindow::buildUi()
     resize(qMin(2100, available.width() * 9 / 10),
            qMin(1180, available.height() * 9 / 10));
     move(available.center() - QPoint(width() / 2, height() / 2));
+    if (available.width() <= 1800 || available.height() <= 1000) {
+        setWindowState(windowState() | Qt::WindowMaximized);
+    }
     updateNavigationLayout();
 
     statusBar()->setStyleSheet(QStringLiteral(
@@ -130,7 +131,7 @@ void MainWindow::updateNavigationLayout()
     if (!navigationPanel_) {
         return;
     }
-    const bool compact = width() < 1500;
+    const bool compact = width() <= 1800;
     navigationPanel_->setFixedWidth(compact ? 180 : 280);
     navigationPanel_->layout()->setContentsMargins(
         compact ? 12 : 24, compact ? 16 : 28,

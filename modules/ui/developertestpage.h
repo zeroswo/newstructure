@@ -107,6 +107,7 @@ private:
     void connectUi();
     void selectDataDirectory();
     bool loadDataDirectory(const QString& rootPath);
+    bool refreshCalibrationRois(bool resetRois = false);
     void computePhaseMaps();
     void computePointResidual();
     void runAutomaticTuning();
@@ -225,7 +226,8 @@ private:
     std::array<QImage, 24> leftImages_;
     std::array<QImage, 24> rightImages_;
     std::array<QRect, 2> cameraRois_;
-    bool bladeRoiProfileActive_ = false;
+    std::array<QRect, 2> calibrationRois_;
+    std::array<bool, 2> roiEdited_{};
     std::array<bool, 2> priorAutomaticRoi_{{true, true}};
     std::vector<DisplayMap> displayMaps_;
     std::unique_ptr<ThreeFrequencyFourStepReconstructor> reconstructor_;
