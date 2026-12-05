@@ -1,7 +1,6 @@
 # 双目三频四步结构光离线测量系统
 
-这是一个基于 Qt 5.15.2 Widgets 的离线测量程序前端，界面和数据选择方式参考
-`D:\codexwork\visual_inspection\newvib`。
+本分支保存 Qt 5.15.2 Widgets 离线测量程序的初始版本。透玻璃双目重建、点云拼接和当前运行说明见 [refraction 分支](https://github.com/zeroswo/newstructure/tree/refraction)。
 
 ## 当前已完成
 
@@ -99,3 +98,7 @@ modules/algorithm/   CUDA 三频四步、哈希匹配和点云重建
 cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH=D:/QT/5.15.2/msvc2019_64 -DOpenCV_DIR=D:/opencv/install/x64/vc17/lib
 cmake --build build
 ```
+
+## 维护文档
+
+更新 README、算法说明或实验记录时，参见[文档与提交约定](CONTRIBUTING.md)。
