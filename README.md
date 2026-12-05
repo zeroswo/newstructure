@@ -21,3 +21,7 @@ Qt Widgets + C++17 + CUDA 的离线重建与算法诊断项目。两台相机通
 本轮验证产物位于 `build/iteration/Verified/app/structure_light.exe`。重新构建时按[工程说明](docs/工程说明.md#5-构建)配置 Qt、OpenCV、CUDA 和 PCL/VTK。
 
 数据根目录包含 `L/` 和 `R/`。按样例选方向，核对输入顺序与真实条纹周期，加载标定并建立 LUT，再以关闭 SWT 的结果作基线。样例路径和操作顺序见[运行步骤](docs/工程说明.md#1-运行步骤)。
+
+## 维护文档
+
+更新 README、算法说明或实验记录时，参见[文档与提交约定](CONTRIBUTING.md)。
