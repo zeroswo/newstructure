@@ -41,3 +41,10 @@ build.ninja
 
 # Office temporary lock files
 ~$*
+
+# Local career documents
+/docs/local/
+*面试*
+*简历*
+*求职*
+*[Ii][Nn][Tt][Ee][Rr][Vv][Ii][Ee][Ww]*
